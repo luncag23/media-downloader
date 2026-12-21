@@ -1,0 +1,70 @@
+name: Build and Release (Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Qt 6 (MSVC 2022 64-bit)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.1"
+          host: "windows"
+          target: "desktop"
+          arch: "win64_msvc2022_64"
+          cache: true
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure CMake (Release)
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release
+
+      - name: Prepare portable package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\portable | Out-Null
+          Copy-Item build\MediaDownloader.exe dist\portable\ -Force
+          windeployqt --release --no-translations --no-opengl-sw dist\portable\MediaDownloader.exe
+
+          # Include yt-dlp.exe și ffmpeg.exe direct în pachet (fallback offline pentru client)
+          New-Item -ItemType Directory -Force -Path dist\portable\bin | Out-Null
+          curl.exe -L --fail --retry 3 -sS -o dist\portable\bin\yt-dlp.exe https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe
+          curl.exe -L --fail --retry 3 -sS -o ffmpeg.zip https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip
+          New-Item -ItemType Directory -Force -Path ffmpeg-tmp | Out-Null
+          tar.exe -xf ffmpeg.zip -C ffmpeg-tmp
+          $ff = Get-ChildItem -Path ffmpeg-tmp -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          Copy-Item $ff.FullName dist\portable\bin\ffmpeg.exe -Force
+
+          Compress-Archive -Path dist\portable\* -DestinationPath dist\MediaDownloader-win64-portable.zip -Force
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y --no-progress
+          }
+          iscc installer\setup.iss
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/MediaDownloader-Setup.exe
+            dist/MediaDownloader-win64-portable.zip

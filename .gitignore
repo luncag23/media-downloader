@@ -1,0 +1,12 @@
+out/
+build/
+bin/
+dist/
+Output/
+.vs/
+*.exe
+*.zip
+*.user
+*.suo
+CMakeUserPresets.json
+.DS_Store
