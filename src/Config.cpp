@@ -1,6 +1,7 @@
 #include "Config.h"
 
 #include <QDir>
+#include <QFileInfo>
 #include <QSettings>
 #include <QStandardPaths>
 
@@ -9,6 +10,8 @@ namespace {
     constexpr auto kFormatKey = "download/format";
     constexpr auto kVideoQualityKey = "download/videoQuality";
     constexpr auto kAudioBitrateKey = "download/audioBitrate";
+    constexpr auto kDarkModeKey = "ui/darkMode";
+    constexpr auto kCookiesPathKey = "download/cookiesPath";
 
     QString defaultDownloadDir() {
         QString dir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
@@ -70,4 +73,28 @@ QString Config::audioBitrate() {
 void Config::setAudioBitrate(const QString& bitrate) {
     QSettings settings;
     settings.setValue(kAudioBitrateKey, bitrate);
+}
+
+bool Config::darkMode() {
+    QSettings settings;
+    return settings.value(kDarkModeKey, false).toBool();
+}
+
+void Config::setDarkMode(bool enabled) {
+    QSettings settings;
+    settings.setValue(kDarkModeKey, enabled);
+}
+
+QString Config::cookiesPath() {
+    QSettings settings;
+    const QString saved = settings.value(kCookiesPathKey).toString();
+    if (!saved.isEmpty() && QFileInfo::exists(saved)) {
+        return QDir::toNativeSeparators(saved);
+    }
+    return {};
+}
+
+void Config::setCookiesPath(const QString& path) {
+    QSettings settings;
+    settings.setValue(kCookiesPathKey, path.isEmpty() ? QString() : QDir::toNativeSeparators(path));
 }

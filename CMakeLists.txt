@@ -7,7 +7,7 @@ set(CMAKE_AUTOMOC ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets Network)
 
-add_executable(MediaDownloader WIN32
+set(APP_SOURCES
     src/main.cpp
     src/Config.h
     src/Config.cpp
@@ -15,7 +15,14 @@ add_executable(MediaDownloader WIN32
     src/Downloader.cpp
     src/MainWindow.h
     src/MainWindow.cpp
- "src/Config.h" "src/Config.cpp" "src/Downloader.h" "src/Downloader.cpp")
+)
+
+if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/icon.ico"
+         AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/app.rc")
+    list(APPEND APP_SOURCES assets/app.rc)
+endif()
+
+add_executable(MediaDownloader WIN32 ${APP_SOURCES})
 
 target_link_libraries(MediaDownloader PRIVATE
     Qt6::Widgets

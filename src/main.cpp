@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 
 #include <QApplication>
+#include <QFont>
 #include <QStyleFactory>
 
 int main(int argc, char* argv[]) {
@@ -12,6 +13,10 @@ int main(int argc, char* argv[]) {
     if (QStyleFactory::keys().contains("Fusion", Qt::CaseInsensitive)) {
         app.setStyle("Fusion");
     }
+
+#ifdef Q_OS_WIN
+    app.setFont(QFont("Segoe UI", 10));
+#endif
 
     MainWindow window;
     window.show();
