@@ -19,6 +19,7 @@ class QListWidget;
 class QProgressBar;
 class QPushButton;
 class QTimeEdit;
+class QUrl;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -46,6 +47,7 @@ private:
     void updateToolsBanner();
     void loadThumbnail(const QString& url);
     void checkForUpdates();
+    void downloadUpdate(const QUrl& url);
     DownloadOptions buildOptionsFromUi(const QString& urlOverride = QString()) const;
     void processNextInQueue();
     void saveCurrentConfig();

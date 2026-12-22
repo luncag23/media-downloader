@@ -5,9 +5,11 @@
 #include <QComboBox>
 #include <QDir>
 #include <QDesktopServices>
+#include <QFile>
 #include <QFileDialog>
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
@@ -19,6 +21,7 @@
 #include <QPen>
 #include <QPalette>
 #include <QPixmap>
+#include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollArea>
@@ -29,7 +32,7 @@
 #include <QVersionNumber>
 
 namespace {
-    constexpr auto kAppVersion = "1.3.0";
+    constexpr auto kAppVersion = "1.4.0";
     constexpr auto kLatestReleaseApi = "https://api.github.com/repos/luncag23/media-downloader/releases/latest";
 
     // Desenează bifa albă folosită de casetele de bifat și întoarce calea ei.
@@ -571,23 +574,58 @@ void MainWindow::checkForUpdates()
     QNetworkRequest req{ QUrl(QLatin1String(kLatestReleaseApi)) };
     req.setRawHeader("User-Agent", "MediaDownloader");
     QNetworkReply* reply = m_net->get(req);
+
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
-        if (reply->error() == QNetworkReply::NoError) {
-            const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
-            const QString tag = doc.object().value(QStringLiteral("tag_name")).toString();
-            const QString htmlUrl = doc.object().value(QStringLiteral("html_url")).toString();
-            QString cleanTag = tag;
-            if (cleanTag.startsWith(QLatin1Char('v'))) {
-                cleanTag.remove(0, 1);
-            }
-            const auto latest = QVersionNumber::fromString(cleanTag);
-            const auto current = QVersionNumber::fromString(QLatin1String(kAppVersion));
-            if (!latest.isNull() && latest > current && !htmlUrl.isEmpty()) {
-                m_updateLabel->setText(QStringLiteral("<a href=\"%1\" style=\"color:#16a34a;\">Actualizare %2 disponibilă</a>").arg(htmlUrl, tag));
-                m_updateLabel->setVisible(true);
+        reply->deleteLater();
+        if (reply->error() != QNetworkReply::NoError) return;
+
+        const QJsonObject release = QJsonDocument::fromJson(reply->readAll()).object();
+        const QString tag = release.value(QStringLiteral("tag_name")).toString();
+        const auto latest = QVersionNumber::fromString(tag.startsWith(QLatin1Char('v')) ? tag.mid(1) : tag);
+        if (latest <= QVersionNumber::fromString(QLatin1String(kAppVersion))) return;
+
+        QString url;
+        const QJsonArray assets = release.value(QStringLiteral("assets")).toArray();
+        for (const auto& asset : assets) {
+            const QJsonObject obj = asset.toObject();
+            if (obj.value(QStringLiteral("name")).toString() == QStringLiteral("MediaDownloader-Setup.exe")) {
+                url = obj.value(QStringLiteral("browser_download_url")).toString();
             }
         }
+        if (url.isEmpty() || m_downloader->isBusy()) return;
+
+        const auto answer = QMessageBox::question(this, QStringLiteral("Actualizare"),
+            QStringLiteral("Versiunea %1 este disponibilă. O instalezi acum?").arg(tag));
+        if (answer == QMessageBox::Yes) {
+            downloadUpdate(QUrl(url));
+        }
+        });
+}
+
+void MainWindow::downloadUpdate(const QUrl& url)
+{
+    centralWidget()->setEnabled(false);
+    m_statusLabel->setText(QStringLiteral("Se descarcă actualizarea..."));
+
+    QNetworkReply* reply = m_net->get(QNetworkRequest(url));
+    connect(reply, &QNetworkReply::downloadProgress, this, [this](qint64 received, qint64 total) {
+        if (total > 0) m_progressBar->setValue(static_cast<int>(received * 100 / total));
+        });
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         reply->deleteLater();
+        QFile file(QDir::tempPath() + QStringLiteral("/MediaDownloaderSetup.exe"));
+        const QByteArray data = reply->readAll();
+        const bool saved = reply->error() == QNetworkReply::NoError
+            && file.open(QIODevice::WriteOnly) && file.write(data) == data.size();
+        file.close();
+
+        if (saved && QProcess::startDetached(file.fileName(), { QStringLiteral("/SILENT") })) {
+            qApp->quit();
+            return;
+        }
+        centralWidget()->setEnabled(true);
+        m_progressBar->setValue(0);
+        m_statusLabel->setText(QStringLiteral("Actualizarea a eșuat."));
         });
 }
 
