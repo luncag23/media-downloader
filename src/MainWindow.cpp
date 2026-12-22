@@ -32,7 +32,7 @@
 #include <QVersionNumber>
 
 namespace {
-    constexpr auto kAppVersion = "1.4.1";
+    constexpr auto kAppVersion = "1.4.3";
     constexpr auto kLatestReleaseApi = "https://api.github.com/repos/luncag23/media-downloader/releases/latest";
 
     // Desenează bifa albă folosită de casetele de bifat și întoarce calea ei.
@@ -64,7 +64,9 @@ MainWindow::MainWindow(QWidget* parent)
 
     setWindowTitle(QStringLiteral("MediaDownloader v%1").arg(QLatin1String(kAppVersion)));
     resize(840, 760);
+
     setMinimumSize(780, 710);
+
     setMaximumSize(1180, 960);
 
     buildUi();
