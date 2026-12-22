@@ -8,7 +8,7 @@ int main(int argc, char* argv[])
     QApplication app(argc, argv);
     app.setStyle(QStringLiteral("Fusion"));
     app.setApplicationName(QStringLiteral("MediaDownloader"));
-    app.setApplicationVersion(QStringLiteral("1.4.4"));
+    app.setApplicationVersion(QStringLiteral("1.5.0"));
     app.setOrganizationName(QStringLiteral("luncag23"));
     // verificare
 

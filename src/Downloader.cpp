@@ -140,9 +140,10 @@ QStringList Downloader::commonYtDlpArgs(const QString& cookiesPath)
     QStringList args = {
         QStringLiteral("--encoding"), QStringLiteral("utf-8"),
         QStringLiteral("--force-ipv4"),
-        QStringLiteral("--concurrent-fragments"), QStringLiteral("4"),
-        QStringLiteral("--retries"), QStringLiteral("5"),
-        QStringLiteral("--fragment-retries"), QStringLiteral("5"),
+        QStringLiteral("--concurrent-fragments"), QStringLiteral("2"),
+        QStringLiteral("--retries"), QStringLiteral("10"),
+        QStringLiteral("--fragment-retries"), QStringLiteral("10"),
+        QStringLiteral("--retry-sleep"), QStringLiteral("http:2"),
         QStringLiteral("--no-warnings")
     };
 
@@ -228,6 +229,9 @@ QString Downloader::friendlyError(const QString& raw)
     if (lower.contains(QStringLiteral("ffmpeg")) &&
         (lower.contains(QStringLiteral("not found")) || lower.contains(QStringLiteral("not installed")))) {
         return QStringLiteral("FFmpeg lipsește. Apasă „Instalează automat” din bara de sus.");
+    }
+    if (lower.contains(QStringLiteral("403")) || lower.contains(QStringLiteral("forbidden"))) {
+        return QStringLiteral("Serverul a refuzat cererea (Eroare 403). Încearcă din nou sau folosește cookies.txt.");
     }
     if (lower.contains(QStringLiteral("sign in to confirm")) || lower.contains(QStringLiteral("cookies"))) {
         return QStringLiteral("Site-ul cere autentificare. Adaugă un fișier cookies.txt opțional.");

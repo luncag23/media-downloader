@@ -2,6 +2,7 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QClipboard>
 #include <QComboBox>
 #include <QDir>
 #include <QDesktopServices>
@@ -33,7 +34,7 @@
 #include <QVersionNumber>
 
 namespace {
-    constexpr auto kAppVersion = "1.4.4";
+    constexpr auto kAppVersion = "1.5.0";
     constexpr auto kLatestReleaseApi = "https://api.github.com/repos/luncag23/media-downloader/releases/latest";
 
     // Generează și salvează bifa albă o singură dată pe disc.
@@ -118,6 +119,8 @@ MainWindow::MainWindow(QWidget* parent)
 
     connect(m_downloader, &Downloader::infoError, this, [this](const QString& err) {
         setBusyUi(false);
+        m_thumbLabel->setPixmap(QPixmap());
+        m_thumbLabel->setText(QStringLiteral("Fără previzualizare"));
         m_statusLabel->setText(err);
         });
 
@@ -203,7 +206,7 @@ void MainWindow::buildUi()
     bannerLayout->addWidget(m_installToolsBtn);
     mainLayout->addWidget(m_toolsBanner);
 
-    // Card Link + Info
+    // Card Link + Verifică
     auto* linkCard = new QFrame(root);
     linkCard->setObjectName(QStringLiteral("card"));
     auto* linkLayout = new QVBoxLayout(linkCard);
@@ -215,15 +218,20 @@ void MainWindow::buildUi()
     m_urlEdit->setPlaceholderText(QStringLiteral("Lipește link-ul video sau playlist..."));
     m_urlEdit->setFixedHeight(38);
     connect(m_urlEdit, &QLineEdit::textChanged, this, [this]() { m_currentTitle.clear(); });
-    m_infoBtn = new QPushButton(QStringLiteral("Info"), linkCard);
+    m_pasteBtn = new QPushButton(QStringLiteral("Lipește"), linkCard);
+    m_pasteBtn->setObjectName(QStringLiteral("pillBtn"));
+    m_pasteBtn->setFixedHeight(38);
+    m_infoBtn = new QPushButton(QStringLiteral("Verifică"), linkCard);
     m_infoBtn->setObjectName(QStringLiteral("pillBtn"));
     m_infoBtn->setFixedHeight(38);
     m_queueBtn = new QPushButton(QStringLiteral("+ Coadă"), linkCard);
     m_queueBtn->setObjectName(QStringLiteral("pillBtn"));
     m_queueBtn->setFixedHeight(38);
+    connect(m_pasteBtn, &QPushButton::clicked, this, &MainWindow::onPasteUrl);
     connect(m_infoBtn, &QPushButton::clicked, this, &MainWindow::onFetchInfo);
     connect(m_queueBtn, &QPushButton::clicked, this, &MainWindow::onAddToQueue);
     urlRow->addWidget(m_urlEdit, 1);
+    urlRow->addWidget(m_pasteBtn);
     urlRow->addWidget(m_infoBtn);
     urlRow->addWidget(m_queueBtn);
     linkLayout->addLayout(urlRow);
@@ -237,7 +245,7 @@ void MainWindow::buildUi()
     previewRow->addWidget(m_thumbLabel);
 
     auto* metaCol = new QVBoxLayout();
-    m_titleLabel = new QLabel(QStringLiteral("Introdu un link și apasă „Info”"), linkCard);
+    m_titleLabel = new QLabel(QStringLiteral("Introdu un link și apasă „Verifică”"), linkCard);
     m_titleLabel->setObjectName(QStringLiteral("videoTitle"));
     m_titleLabel->setWordWrap(true);
     m_metaLabel = new QLabel(linkCard);
@@ -521,6 +529,17 @@ void MainWindow::onBrowseCookies()
     }
 }
 
+void MainWindow::onPasteUrl()
+{
+    if (QClipboard* cb = QApplication::clipboard()) {
+        const QString text = cb->text().trimmed();
+        if (!text.isEmpty()) {
+            m_urlEdit->setText(text);
+            m_urlEdit->setFocus();
+        }
+    }
+}
+
 void MainWindow::onFetchInfo()
 {
     const QString url = m_urlEdit->text().trimmed();
@@ -543,6 +562,8 @@ void MainWindow::onFetchInfo()
         return;
     }
 
+    m_thumbLabel->setPixmap(QPixmap());
+    m_thumbLabel->setText(QStringLiteral("Se încarcă..."));
     setBusyUi(true);
     m_statusLabel->setText(QStringLiteral("Se încarcă informațiile..."));
     m_downloader->fetchInfo(url, m_cookiesEdit->text().trimmed());
@@ -556,13 +577,20 @@ void MainWindow::loadThumbnail(const QString& url)
         m_thumbReply = nullptr;
     }
 
+    m_thumbLabel->setPixmap(QPixmap());
+
     if (url.trimmed().isEmpty()) {
-        m_thumbLabel->setPixmap(QPixmap());
         m_thumbLabel->setText(QStringLiteral("Fără previzualizare"));
         return;
     }
 
-    QNetworkReply* reply = m_net->get(QNetworkRequest(QUrl(url)));
+    m_thumbLabel->setText(QStringLiteral("Se încarcă..."));
+
+    QNetworkRequest req{ QUrl(url.trimmed()) };
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setRawHeader("User-Agent", "Mozilla/5.0");
+
+    QNetworkReply* reply = m_net->get(req);
     m_thumbReply = reply;
 
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
@@ -570,12 +598,18 @@ void MainWindow::loadThumbnail(const QString& url)
             reply->deleteLater();
             return;
         }
+        bool loaded = false;
         if (reply->error() == QNetworkReply::NoError) {
             QPixmap pm;
             if (pm.loadFromData(reply->readAll())) {
                 m_thumbLabel->setPixmap(pm.scaled(m_thumbLabel->size(), Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation));
                 m_thumbLabel->setText(QString());
+                loaded = true;
             }
+        }
+        if (!loaded) {
+            m_thumbLabel->setPixmap(QPixmap());
+            m_thumbLabel->setText(QStringLiteral("Fără previzualizare"));
         }
         m_thumbReply = nullptr;
         reply->deleteLater();
@@ -754,6 +788,7 @@ void MainWindow::saveCurrentConfig()
 void MainWindow::setBusyUi(bool busy)
 {
     m_downloadBtn->setEnabled(!busy);
+    m_pasteBtn->setEnabled(!busy);
     m_infoBtn->setEnabled(!busy);
     m_queueBtn->setEnabled(!busy);
     m_installToolsBtn->setEnabled(!busy);

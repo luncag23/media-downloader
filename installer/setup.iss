@@ -1,5 +1,5 @@
 ﻿#define MyAppName "MediaDownloader"
-#define MyAppVersion "1.4.4"
+#define MyAppVersion "1.5.0"
 #define MyAppPublisher "luncag23"
 #define MyAppURL "https://github.com/luncag23/media-downloader"
 #define MyAppExeName "MediaDownloader.exe"

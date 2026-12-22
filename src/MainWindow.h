@@ -33,6 +33,7 @@ private slots:
     void onBrowseOutput();
     void onResetDownloads();
     void onBrowseCookies();
+    void onPasteUrl();
     void onFetchInfo();
     void onAddToQueue();
     void onDownloadNow();
@@ -71,6 +72,7 @@ private:
     QLabel* m_updateLabel = nullptr;
 
     QLineEdit* m_urlEdit = nullptr;
+    QPushButton* m_pasteBtn = nullptr;
     QPushButton* m_infoBtn = nullptr;
     QPushButton* m_queueBtn = nullptr;
 
