@@ -4,6 +4,7 @@
 
 #include <QMainWindow>
 
+class QCheckBox;
 class QComboBox;
 class QLabel;
 class QLineEdit;
@@ -47,6 +48,7 @@ private:
     void setControlsBusy(bool busy);
     void loadThumbnail(const QString& url);
     static QString formatDuration(int seconds);
+    static int parseTimestampToSeconds(const QString& text);
 
     Downloader* m_downloader = nullptr;
     QNetworkAccessManager* m_network = nullptr;
@@ -65,6 +67,10 @@ private:
     QRadioButton* m_mp4Radio = nullptr;
     QRadioButton* m_mp3Radio = nullptr;
     QComboBox* m_qualityCombo = nullptr;
+
+    QCheckBox* m_sectionCheck = nullptr;
+    QLineEdit* m_startEdit = nullptr;
+    QLineEdit* m_endEdit = nullptr;
 
     QLineEdit* m_folderEdit = nullptr;
     QPushButton* m_browseBtn = nullptr;

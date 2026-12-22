@@ -190,7 +190,16 @@ void Downloader::startDownload(const DownloadOptions& options) {
     emit statusChanged("Se pregătește descărcarea...");
 
     const QString ffmpegDir = QFileInfo(m_ffmpegPath).absolutePath();
-    const QString outputTemplate = QDir(options.outputDir).filePath("%(title).120s.%(ext)s");
+    QString outputTemplate = QDir(options.outputDir).filePath("%(title).120s.%(ext)s");
+    if (options.useSection) {
+        QString safeStart = options.sectionStart.trimmed();
+        QString safeEnd = options.sectionEnd.trimmed();
+        safeStart.replace(':', '-');
+        safeEnd.replace(':', '-');
+        outputTemplate = QDir(options.outputDir).filePath(
+            QString("%(title).95s [%1_%2].%(ext)s").arg(safeStart, safeEnd)
+        );
+    }
 
     QStringList args = {
         "--no-playlist",
@@ -220,6 +229,12 @@ void Downloader::startDownload(const DownloadOptions& options) {
             << "--recode-video" << "mp4"
             << "--postprocessor-args"
             << "ffmpeg:-c:v libx264 -pix_fmt yuv420p -preset fast -crf 22 -c:a aac -b:a 192k -movflags +faststart";
+    }
+
+    if (options.useSection) {
+        args << "--download-sections"
+            << QString("*%1-%2").arg(options.sectionStart.trimmed(), options.sectionEnd.trimmed())
+            << "--force-keyframes-at-cuts";
     }
 
     args << cleanUrl;

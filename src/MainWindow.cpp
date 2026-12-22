@@ -2,6 +2,7 @@
 #include "Config.h"
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
 #include <QDesktopServices>
@@ -43,8 +44,8 @@ MainWindow::MainWindow(QWidget* parent)
 
 void MainWindow::setupUi() {
     setWindowTitle("MediaDownloader");
-    resize(700, 520);
-    setMinimumSize(620, 480);
+    resize(720, 580);
+    setMinimumSize(640, 520);
 
     auto* central = new QWidget(this);
     auto* root = new QVBoxLayout(central);
@@ -130,6 +131,38 @@ void MainWindow::setupUi() {
     optionsLayout->addWidget(m_qualityCombo);
     root->addWidget(optionsGroup);
 
+    // Secvență (Start - Finish)
+    auto* sectionGroup = new QGroupBox("Secvență (opțional)", central);
+    auto* sectionLayout = new QHBoxLayout(sectionGroup);
+    sectionLayout->setSpacing(12);
+
+    m_sectionCheck = new QCheckBox("Descarcă doar o parte", sectionGroup);
+
+    auto* startLabel = new QLabel("Start:", sectionGroup);
+    m_startEdit = new QLineEdit(sectionGroup);
+    m_startEdit->setPlaceholderText("00:00:00");
+    m_startEdit->setMaximumWidth(110);
+    m_startEdit->setEnabled(false);
+
+    auto* endLabel = new QLabel("Finish:", sectionGroup);
+    m_endEdit = new QLineEdit(sectionGroup);
+    m_endEdit->setPlaceholderText("00:01:30");
+    m_endEdit->setMaximumWidth(110);
+    m_endEdit->setEnabled(false);
+
+    auto* hintLabel = new QLabel("(MM:SS sau HH:MM:SS)", sectionGroup);
+    hintLabel->setStyleSheet("QLabel { color: #9a9a9a; }");
+
+    sectionLayout->addWidget(m_sectionCheck);
+    sectionLayout->addSpacing(8);
+    sectionLayout->addWidget(startLabel);
+    sectionLayout->addWidget(m_startEdit);
+    sectionLayout->addWidget(endLabel);
+    sectionLayout->addWidget(m_endEdit);
+    sectionLayout->addWidget(hintLabel);
+    sectionLayout->addStretch();
+    root->addWidget(sectionGroup);
+
     // Folder destinație
     auto* folderGroup = new QGroupBox("Folder destinație", central);
     auto* folderLayout = new QHBoxLayout(folderGroup);
@@ -207,6 +240,14 @@ void MainWindow::applyConnections() {
     connect(m_mp4Radio, &QRadioButton::toggled, this, &MainWindow::onFormatChanged);
     connect(m_qualityCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onQualityChanged);
     connect(m_browseBtn, &QPushButton::clicked, this, &MainWindow::onBrowseFolderClicked);
+
+    connect(m_sectionCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        m_startEdit->setEnabled(checked && m_downloadBtn->isEnabled());
+        m_endEdit->setEnabled(checked && m_downloadBtn->isEnabled());
+        if (checked && m_startEdit->text().trimmed().isEmpty()) {
+            m_startEdit->setText("00:00:00");
+        }
+        });
 
     connect(m_downloadBtn, &QPushButton::clicked, this, &MainWindow::onDownloadClicked);
     connect(m_cancelBtn, &QPushButton::clicked, this, &MainWindow::onCancelClicked);
@@ -293,6 +334,9 @@ void MainWindow::setControlsBusy(bool busy) {
     m_mp4Radio->setEnabled(!busy);
     m_mp3Radio->setEnabled(!busy);
     m_qualityCombo->setEnabled(!busy);
+    m_sectionCheck->setEnabled(!busy);
+    m_startEdit->setEnabled(!busy && m_sectionCheck->isChecked());
+    m_endEdit->setEnabled(!busy && m_sectionCheck->isChecked());
     m_browseBtn->setEnabled(!busy);
     m_downloadBtn->setEnabled(!busy);
     m_updateBtn->setEnabled(!busy);
@@ -312,6 +356,9 @@ void MainWindow::onClearClicked() {
     m_metaLabel->clear();
     m_thumbLabel->setPixmap(QPixmap());
     m_thumbLabel->setText("Fără previzualizare");
+    m_sectionCheck->setChecked(false);
+    m_startEdit->clear();
+    m_endEdit->clear();
     m_progressBar->setValue(0);
     m_statusLabel->setText("Gata.");
     m_speedLabel->clear();
@@ -383,6 +430,26 @@ void MainWindow::onDownloadClicked() {
         opts.videoQuality = m_qualityCombo->currentData().toString();
     }
 
+    if (m_sectionCheck->isChecked()) {
+        const QString startStr = m_startEdit->text().trimmed();
+        const QString endStr = m_endEdit->text().trimmed();
+        const int startSec = parseTimestampToSeconds(startStr);
+        const int endSec = parseTimestampToSeconds(endStr);
+
+        if (startSec < 0 || endSec < 0 || endSec <= startSec) {
+            QMessageBox::warning(
+                this,
+                "Secvență invalidă",
+                "Introdu timpi valizi (MM:SS sau HH:MM:SS), iar Finish trebuie să fie mai mare decât Start."
+            );
+            return;
+        }
+
+        opts.useSection = true;
+        opts.sectionStart = startStr;
+        opts.sectionEnd = endStr;
+    }
+
     setControlsBusy(true);
     m_progressBar->setValue(0);
     m_speedLabel->clear();
@@ -415,6 +482,9 @@ void MainWindow::onInfoReady(const MediaInfo& info) {
     }
     if (info.durationSec > 0) {
         metaParts << formatDuration(info.durationSec);
+        if (m_endEdit->text().trimmed().isEmpty()) {
+            m_endEdit->setText(formatDuration(info.durationSec));
+        }
     }
     if (!info.uploader.isEmpty()) {
         metaParts << info.uploader;
@@ -522,4 +592,30 @@ QString MainWindow::formatDuration(int seconds) {
     return QString("%1:%2")
         .arg(mins)
         .arg(secs, 2, 10, QChar('0'));
+}
+
+int MainWindow::parseTimestampToSeconds(const QString& text) {
+    const QString clean = text.trimmed();
+    if (clean.isEmpty()) {
+        return -1;
+    }
+
+    const QStringList parts = clean.split(':');
+    if (parts.size() < 1 || parts.size() > 3) {
+        return -1;
+    }
+
+    int total = 0;
+    for (int i = 0; i < parts.size(); ++i) {
+        bool ok = false;
+        const int value = parts[i].toInt(&ok);
+        if (!ok || value < 0) {
+            return -1;
+        }
+        if (parts.size() > 1 && i > 0 && value >= 60) {
+            return -1;
+        }
+        total = total * 60 + value;
+    }
+    return total;
 }

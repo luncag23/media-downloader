@@ -18,6 +18,10 @@ struct DownloadOptions {
     QString format = "mp4";        // "mp4" sau "mp3"
     QString videoQuality = "best"; // "best", "1080", "720", "480"
     QString audioBitrate = "192";  // "128", "192", "320"
+
+    bool useSection = false;
+    QString sectionStart;          // ex. "00:00:30"
+    QString sectionEnd;            // ex. "00:01:45"
 };
 
 class Downloader : public QObject {
