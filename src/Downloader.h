@@ -3,29 +3,30 @@
 #include <QObject>
 #include <QProcess>
 #include <QString>
+#include <QStringList>
 
-struct MediaInfo {
+struct VideoInfo {
+    QString url;
     QString title;
     QString uploader;
-    QString platform;
+    QString durationText;
+    int durationSeconds = 0;
     QString thumbnailUrl;
-    int durationSec = 0;
 };
 
 struct DownloadOptions {
     QString url;
     QString outputDir;
-    QString format = "mp4";        // "mp4" sau "mp3"
-    QString videoQuality = "best"; // "best", "1080", "720", "480"
-    QString audioBitrate = "192";  // "128", "192", "320"
-
-    bool useSection = false;
-    QString sectionStart;          // ex. "00:00:30"
-    QString sectionEnd;            // ex. "00:01:45"
-
-    bool downloadPlaylist = false;
-    bool embedSubtitles = false;
+    QString format;        // "mp4" sau "mp3"
+    QString videoQuality;  // "best", "1080", "720", "480"
+    QString audioBitrate;  // "320", "192", "128"
     QString cookiesPath;
+    bool isPlaylist = false;
+    bool downloadSubtitles = false;
+    bool useCut = false;
+    QString startTime;     // ex: "00:00:10"
+    QString endTime;       // ex: "00:01:30"
+    QString knownTitle;
 };
 
 class Downloader : public QObject {
@@ -35,71 +36,64 @@ public:
     explicit Downloader(QObject* parent = nullptr);
     ~Downloader() override;
 
-    void refreshTools();
+    static QString appDataBinDir();
+    static QString findYtDlp();
+    static QString findFfmpeg();
+    static bool toolsReady();
+    static void cleanupTempFiles();
 
-    QString ytDlpPath() const { return m_ytDlpPath; }
-    QString ffmpegPath() const { return m_ffmpegPath; }
-    bool hasYtDlp() const { return !m_ytDlpPath.isEmpty(); }
-    bool hasFfmpeg() const { return !m_ffmpegPath.isEmpty(); }
+    void installTools();
+    void fetchInfo(const QString& url, const QString& cookiesPath = QString());
+    void startDownload(const DownloadOptions& opts);
+    void cancel();
     bool isBusy() const;
 
-    void fetchInfo(const QString& url, const QString& cookiesPath = {});
-    void startDownload(const DownloadOptions& options);
-    void updateEngine();
-    void installMissingTools();
-    void cancel();
-
 signals:
-    void infoReady(const MediaInfo& info);
-    void progressChanged(int percent, const QString& speed, const QString& eta);
-    void processingChanged(bool active);
-    void statusChanged(const QString& message);
-    void downloadFinished(bool success, const QString& message);
-    void updateFinished(bool success, const QString& message);
-    void toolsInstallFinished(bool success, const QString& message);
-    void errorOccurred(const QString& message);
+    void toolsInstallProgress(const QString& message);
+    void toolsInstallFinished(bool ok, const QString& error);
 
-private slots:
-    void onReadyReadStdOut();
-    void onReadyReadStdErr();
-    void onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus);
-    void onProcessError(QProcess::ProcessError error);
+    void infoReady(const VideoInfo& info);
+    void infoError(const QString& error);
+
+    void progressChanged(int percent, const QString& status, bool indeterminate);
+    void downloadFinished(bool ok, const QString& message, const QString& outputDir);
 
 private:
-    enum class Mode {
+    enum class Stage {
         Idle,
-        FetchInfo,
-        Download,
-        CutLocal,
-        Update,
-        InstallTools
+        InstallingTools,
+        FetchingInfo,
+        Downloading,
+        DownloadingForCut,
+        ProbingCodec,
+        Transcoding,
+        CuttingLocal
     };
 
-    static QString findExecutable(const QString& baseName);
-    static QString buildVideoFormatSelector(const QString& quality);
-    static QString sanitizeFilename(const QString& name);
-    static QString friendlyError(const QString& rawError);
-    static QString stripAnsi(const QString& text);
+    void runProcess(const QString& program, const QStringList& args, Stage stage);
+    void startNextInstallStep();
+    void proceedAfterDownload();
+    void startCodecProbe(const QString& filePath);
+    void startUniversalTranscode(const QString& filePath);
+    void startLocalCut(const QString& sourcePath);
+    QString detectBestH264Encoder(const QString& ffmpegPath);
 
-    void processOutputLine(const QString& line);
-    void handleFetchInfoFinished(int exitCode);
-    void startLocalCut();
-    void resetState();
+    static QStringList commonYtDlpArgs(const QString& cookiesPath);
+    static QString sanitizeFileName(const QString& name);
+    static QString formatTimeTag(const QString& time);
+    static QString friendlyError(const QString& raw);
+    static QString formatDuration(int totalSeconds);
 
     QProcess* m_process = nullptr;
-    Mode m_mode = Mode::Idle;
+    Stage m_stage = Stage::Idle;
     bool m_cancelled = false;
-    bool m_isProcessing = false;
 
-    QString m_ytDlpPath;
-    QString m_ffmpegPath;
-
-    DownloadOptions m_activeOptions;
-    QString m_tempMediaPath;
-    QString m_sourceTitle;
-    QString m_finalMediaPath;
-
-    QString m_stdoutBuffer;
-    QString m_stdoutLineBuffer;
-    QString m_stderrBuffer;
+    DownloadOptions m_opts;
+    QString m_stdoutBuf;
+    QString m_stderrBuf;
+    QString m_lastOutputPath;
+    QString m_cutSourcePath;
+    QString m_detectedTitle;
+    QString m_cachedEncoder;
+    int m_installStep = 0;
 };

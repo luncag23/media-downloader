@@ -1,22 +1,17 @@
+#include "Downloader.h"
 #include "MainWindow.h"
 
 #include <QApplication>
-#include <QFont>
-#include <QStyleFactory>
 
-int main(int argc, char* argv[]) {
+int main(int argc, char* argv[])
+{
     QApplication app(argc, argv);
+    app.setStyle(QStringLiteral("Fusion"));
+    app.setApplicationName(QStringLiteral("MediaDownloader"));
+    app.setApplicationVersion(QStringLiteral("1.3.0"));
+    app.setOrganizationName(QStringLiteral("luncag23"));
 
-    QCoreApplication::setOrganizationName("MediaDownloader");
-    QCoreApplication::setApplicationName("MediaDownloader");
-
-    if (QStyleFactory::keys().contains("Fusion", Qt::CaseInsensitive)) {
-        app.setStyle("Fusion");
-    }
-
-#ifdef Q_OS_WIN
-    app.setFont(QFont("Segoe UI", 10));
-#endif
+    Downloader::cleanupTempFiles();
 
     MainWindow window;
     window.show();

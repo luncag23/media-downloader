@@ -22,3 +22,28 @@ public:
     static QString cookiesPath();
     static void setCookiesPath(const QString& path);
 };
+
+struct AppConfig {
+    QString outputDir;
+    QString format;
+    QString videoQuality;
+    QString audioBitrate;
+    QString cookiesPath;
+    bool darkMode = false;
+};
+
+inline AppConfig loadConfig()
+{
+    return { Config::outputDir(), Config::format(), Config::videoQuality(),
+             Config::audioBitrate(), Config::cookiesPath(), Config::darkMode() };
+}
+
+inline void saveConfig(const AppConfig& c)
+{
+    Config::setOutputDir(c.outputDir);
+    Config::setFormat(c.format);
+    Config::setVideoQuality(c.videoQuality);
+    Config::setAudioBitrate(c.audioBitrate);
+    Config::setCookiesPath(c.cookiesPath);
+    Config::setDarkMode(c.darkMode);
+}

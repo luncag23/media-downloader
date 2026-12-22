@@ -1,15 +1,11 @@
 #include "MainWindow.h"
-#include "Config.h"
 
 #include <QApplication>
-#include <QButtonGroup>
 #include <QCheckBox>
-#include <QClipboard>
 #include <QComboBox>
-#include <QDesktopServices>
 #include <QDir>
+#include <QDesktopServices>
 #include <QFileDialog>
-#include <QFileInfo>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QJsonDocument>
@@ -18,1136 +14,697 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
-#include <QNetworkAccessManager>
-#include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPainter>
+#include <QPen>
+#include <QPalette>
 #include <QPixmap>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QStandardPaths>
+#include <QTimeEdit>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QVersionNumber>
-#include <QWidget>
 
 namespace {
-    constexpr auto kAppVersion = "1.2.0";
+    constexpr auto kAppVersion = "1.3.0";
     constexpr auto kLatestReleaseApi = "https://api.github.com/repos/luncag23/media-downloader/releases/latest";
+
+    // Desenează bifa albă folosită de casetele de bifat și întoarce calea ei.
+    QString checkIconPath()
+    {
+        const QString path = QDir::tempPath() + QStringLiteral("/md_check.png");
+        QPixmap pm(32, 32);
+        pm.fill(Qt::transparent);
+        QPainter painter(&pm);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QPen(Qt::white, 4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter.drawPolyline(QPolygonF{ QPointF(7, 17), QPointF(13, 23), QPointF(25, 10) });
+        painter.end();
+        pm.save(path);
+        return path;
+    }
 } // namespace
 
 MainWindow::MainWindow(QWidget* parent)
-    : QMainWindow(parent),
-    m_downloader(new Downloader(this)),
-    m_network(new QNetworkAccessManager(this)) {
-    m_darkMode = Config::darkMode();
-    setupUi();
-    applyStyleSheet();
-    applyConnections();
-    loadSettings();
-    refreshToolsBanner();
-    updateQueueVisibility();
-
-    if (!m_downloader->hasYtDlp() || !m_downloader->hasFfmpeg()) {
-        m_warningLabel->setText("Se instalează automat componentele necesare (yt-dlp și FFmpeg). Te rog așteaptă...");
-        m_warningLabel->setVisible(true);
-        setControlsBusy(true);
-        m_progressBar->setRange(0, 0);
-        m_downloader->installMissingTools();
+    : QMainWindow(parent)
+    , m_downloader(new Downloader(this))
+    , m_net(new QNetworkAccessManager(this))
+{
+    m_config = loadConfig();
+    if (m_config.outputDir.trimmed().isEmpty()) {
+        m_config.outputDir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
     }
-    else {
-        checkForAppUpdates();
-    }
-}
+    m_format = (m_config.format == QLatin1String("mp3")) ? QStringLiteral("mp3") : QStringLiteral("mp4");
 
-void MainWindow::setupUi() {
-    setWindowTitle(QString("MediaDownloader v%1").arg(kAppVersion));
+    setWindowTitle(QStringLiteral("MediaDownloader v%1").arg(QLatin1String(kAppVersion)));
     resize(840, 760);
     setMinimumSize(780, 710);
     setMaximumSize(1180, 960);
 
-    auto* central = new QWidget(this);
-    central->setObjectName("rootWidget");
-    auto* root = new QVBoxLayout(central);
-    root->setContentsMargins(24, 20, 24, 20);
-    root->setSpacing(12);
+    buildUi();
+    applyTheme(m_config.darkMode);
+    updateToolsBanner();
+
+    connect(m_downloader, &Downloader::toolsInstallProgress, this, [this](const QString& msg) {
+        m_toolsLabel->setText(msg);
+        m_statusLabel->setText(msg);
+        });
+
+    connect(m_downloader, &Downloader::toolsInstallFinished, this, [this](bool ok, const QString& err) {
+        setBusyUi(false);
+        updateToolsBanner();
+        if (ok) {
+            m_statusLabel->setText(QStringLiteral("yt-dlp și FFmpeg au fost instalate."));
+        }
+        else {
+            m_statusLabel->setText(err);
+            QMessageBox::warning(this, QStringLiteral("Instalare eșuată"), err);
+        }
+        });
+
+    connect(m_downloader, &Downloader::infoReady, this, [this](const VideoInfo& info) {
+        setBusyUi(false);
+        const QString key = m_urlEdit->text().trimmed();
+        m_infoCache.insert(key, info);
+
+        m_currentTitle = info.title;
+        m_titleLabel->setText(info.title.isEmpty() ? QStringLiteral("Fără titlu") : info.title);
+        QString meta = info.uploader;
+        if (!info.durationText.isEmpty()) {
+            meta += meta.isEmpty() ? info.durationText : QStringLiteral("  •  ") + info.durationText;
+            m_endEdit->setTime(QTime(0, 0).addSecs(info.durationSeconds));
+        }
+        m_metaLabel->setText(meta);
+        loadThumbnail(info.thumbnailUrl);
+        m_statusLabel->setText(QStringLiteral("Informații încărcate."));
+        });
+
+    connect(m_downloader, &Downloader::infoError, this, [this](const QString& err) {
+        setBusyUi(false);
+        m_statusLabel->setText(err);
+        });
+
+    connect(m_downloader, &Downloader::progressChanged, this, [this](int pct, const QString& status, bool indeterminate) {
+        if (indeterminate) {
+            m_progressBar->setRange(0, 0);
+        }
+        else {
+            m_progressBar->setRange(0, 100);
+            m_progressBar->setValue(pct);
+        }
+        m_statusLabel->setText(status);
+        });
+
+    connect(m_downloader, &Downloader::downloadFinished, this, [this](bool ok, const QString& msg, const QString&) {
+        m_progressBar->setRange(0, 100);
+        m_progressBar->setValue(ok ? 100 : 0);
+        m_statusLabel->setText(msg);
+
+        if (m_runningQueue && !m_queue.isEmpty()) {
+            processNextInQueue();
+            return;
+        }
+
+        m_runningQueue = false;
+        setBusyUi(false);
+        if (!ok) {
+            QMessageBox::warning(this, QStringLiteral("Eroare la descărcare"), msg);
+        }
+        });
+
+    checkForUpdates();
+}
+
+void MainWindow::buildUi()
+{
+    auto* scroll = new QScrollArea(this);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    setCentralWidget(scroll);
+
+    auto* root = new QWidget(scroll);
+    scroll->setWidget(root);
+
+    auto* mainLayout = new QVBoxLayout(root);
+    mainLayout->setContentsMargins(24, 20, 24, 20);
+    mainLayout->setSpacing(14);
 
     // Header
-    auto* headerRow = new QHBoxLayout();
-    auto* titleCol = new QVBoxLayout();
-    titleCol->setSpacing(2);
+    auto* header = new QHBoxLayout();
+    auto* titleBox = new QVBoxLayout();
+    auto* appTitle = new QLabel(QStringLiteral("MediaDownloader"), root);
+    appTitle->setObjectName(QStringLiteral("appTitle"));
+    auto* appSub = new QLabel(QStringLiteral("YouTube, Facebook, Instagram, TikTok — MP4 & MP3 universal"), root);
+    appSub->setObjectName(QStringLiteral("appSubtitle"));
+    titleBox->addWidget(appTitle);
+    titleBox->addWidget(appSub);
+    header->addLayout(titleBox, 1);
 
-    auto* appTitle = new QLabel("MediaDownloader", central);
-    appTitle->setObjectName("appTitle");
-    auto* appSubtitle = new QLabel("YouTube, Facebook, Instagram, TikTok  →  MP4 universal sau MP3", central);
-    appSubtitle->setObjectName("appSubtitle");
+    m_updateLabel = new QLabel(root);
+    m_updateLabel->setOpenExternalLinks(true);
+    m_updateLabel->setVisible(false);
+    header->addWidget(m_updateLabel);
 
-    titleCol->addWidget(appTitle);
-    titleCol->addWidget(appSubtitle);
+    m_themeBtn = new QPushButton(m_config.darkMode ? QStringLiteral("Mod luminos") : QStringLiteral("Mod întunecat"), root);
+    m_themeBtn->setObjectName(QStringLiteral("pillBtn"));
+    m_themeBtn->setFixedHeight(34);
+    connect(m_themeBtn, &QPushButton::clicked, this, &MainWindow::onThemeToggled);
+    header->addWidget(m_themeBtn);
+    mainLayout->addLayout(header);
 
-    m_themeBtn = new QPushButton(m_darkMode ? "☀" : "☾", central);
-    m_themeBtn->setObjectName("ghostBtn");
-    m_themeBtn->setToolTip("Schimbă tema Light / Dark");
-    m_themeBtn->setFixedSize(36, 34);
-    m_themeBtn->setCursor(Qt::PointingHandCursor);
+    // Banner instrumente
+    m_toolsBanner = new QFrame(root);
+    m_toolsBanner->setObjectName(QStringLiteral("banner"));
+    auto* bannerLayout = new QHBoxLayout(m_toolsBanner);
+    bannerLayout->setContentsMargins(14, 10, 14, 10);
+    m_toolsLabel = new QLabel(QStringLiteral("yt-dlp sau FFmpeg lipsește."), m_toolsBanner);
+    m_installToolsBtn = new QPushButton(QStringLiteral("Instalează automat"), m_toolsBanner);
+    m_installToolsBtn->setObjectName(QStringLiteral("primaryBtn"));
+    m_installToolsBtn->setFixedHeight(32);
+    connect(m_installToolsBtn, &QPushButton::clicked, this, &MainWindow::onInstallTools);
+    bannerLayout->addWidget(m_toolsLabel, 1);
+    bannerLayout->addWidget(m_installToolsBtn);
+    mainLayout->addWidget(m_toolsBanner);
 
-    m_updateBtn = new QPushButton("Actualizează motorul", central);
-    m_updateBtn->setObjectName("ghostBtn");
-    m_updateBtn->setFixedHeight(34);
-    m_updateBtn->setCursor(Qt::PointingHandCursor);
-
-    headerRow->addLayout(titleCol, 1);
-    headerRow->addWidget(m_themeBtn, 0, Qt::AlignVCenter);
-    headerRow->addSpacing(6);
-    headerRow->addWidget(m_updateBtn, 0, Qt::AlignVCenter);
-    root->addLayout(headerRow);
-
-    // Banner update nou pe GitHub
-    m_updateBanner = new QLabel(central);
-    m_updateBanner->setObjectName("updateBanner");
-    m_updateBanner->setOpenExternalLinks(true);
-    m_updateBanner->setWordWrap(true);
-    m_updateBanner->setVisible(false);
-    root->addWidget(m_updateBanner);
-
-    // Banner avertisment / instalare automată
-    m_warningLabel = new QLabel(central);
-    m_warningLabel->setObjectName("warningBanner");
-    m_warningLabel->setWordWrap(true);
-    m_warningLabel->setVisible(false);
-    root->addWidget(m_warningLabel);
-
-    // Card 1: Link
-    auto* urlCard = new QFrame(central);
-    urlCard->setObjectName("card");
-    auto* urlCardLayout = new QVBoxLayout(urlCard);
-    urlCardLayout->setContentsMargins(18, 14, 18, 14);
-    urlCardLayout->setSpacing(8);
-
-    auto* urlHeading = new QLabel("LINK VIDEO, PLAYLIST SAU AUDIO", urlCard);
-    urlHeading->setObjectName("sectionLabel");
+    // Card Link + Info
+    auto* linkCard = new QFrame(root);
+    linkCard->setObjectName(QStringLiteral("card"));
+    auto* linkLayout = new QVBoxLayout(linkCard);
+    linkLayout->setContentsMargins(16, 14, 16, 14);
+    linkLayout->setSpacing(10);
 
     auto* urlRow = new QHBoxLayout();
-    urlRow->setSpacing(8);
-
-    m_urlEdit = new QLineEdit(urlCard);
-    m_urlEdit->setPlaceholderText("Lipește linkul aici (ex: https://www.youtube.com/watch?v=...)");
-    m_urlEdit->setFixedHeight(40);
-
-    m_pasteBtn = new QPushButton("Lipește", urlCard);
-    m_pasteBtn->setObjectName("secondaryBtn");
-    m_pasteBtn->setFixedHeight(40);
-    m_pasteBtn->setCursor(Qt::PointingHandCursor);
-
-    m_checkBtn = new QPushButton("Verifică", urlCard);
-    m_checkBtn->setObjectName("accentBtn");
-    m_checkBtn->setFixedHeight(40);
-    m_checkBtn->setCursor(Qt::PointingHandCursor);
-
-    m_clearBtn = new QPushButton("✕", urlCard);
-    m_clearBtn->setObjectName("iconBtn");
-    m_clearBtn->setToolTip("Șterge linkul");
-    m_clearBtn->setFixedSize(40, 40);
-    m_clearBtn->setCursor(Qt::PointingHandCursor);
-
+    m_urlEdit = new QLineEdit(linkCard);
+    m_urlEdit->setPlaceholderText(QStringLiteral("Lipește link-ul video sau playlist..."));
+    m_urlEdit->setFixedHeight(38);
+    connect(m_urlEdit, &QLineEdit::textChanged, this, [this]() { m_currentTitle.clear(); });
+    m_infoBtn = new QPushButton(QStringLiteral("Info"), linkCard);
+    m_infoBtn->setObjectName(QStringLiteral("pillBtn"));
+    m_infoBtn->setFixedHeight(38);
+    m_queueBtn = new QPushButton(QStringLiteral("+ Coadă"), linkCard);
+    m_queueBtn->setObjectName(QStringLiteral("pillBtn"));
+    m_queueBtn->setFixedHeight(38);
+    connect(m_infoBtn, &QPushButton::clicked, this, &MainWindow::onFetchInfo);
+    connect(m_queueBtn, &QPushButton::clicked, this, &MainWindow::onAddToQueue);
     urlRow->addWidget(m_urlEdit, 1);
-    urlRow->addWidget(m_pasteBtn);
-    urlRow->addWidget(m_checkBtn);
-    urlRow->addWidget(m_clearBtn);
+    urlRow->addWidget(m_infoBtn);
+    urlRow->addWidget(m_queueBtn);
+    linkLayout->addLayout(urlRow);
 
-    urlCardLayout->addWidget(urlHeading);
-    urlCardLayout->addLayout(urlRow);
-    root->addWidget(urlCard);
-
-    // Card 2: Previzualizare
-    auto* previewCard = new QFrame(central);
-    previewCard->setObjectName("card");
-    auto* previewLayout = new QHBoxLayout(previewCard);
-    previewLayout->setContentsMargins(18, 14, 18, 14);
-    previewLayout->setSpacing(16);
-
-    m_thumbLabel = new QLabel("Fără previzualizare", previewCard);
-    m_thumbLabel->setObjectName("thumbBox");
-    m_thumbLabel->setFixedSize(176, 99);
+    auto* previewRow = new QHBoxLayout();
+    previewRow->setSpacing(12);
+    m_thumbLabel = new QLabel(QStringLiteral("Fără previzualizare"), linkCard);
+    m_thumbLabel->setObjectName(QStringLiteral("thumbBox"));
     m_thumbLabel->setAlignment(Qt::AlignCenter);
+    m_thumbLabel->setFixedSize(160, 90);
+    previewRow->addWidget(m_thumbLabel);
 
-    auto* infoCol = new QVBoxLayout();
-    infoCol->setSpacing(6);
-
-    m_titleLabel = new QLabel("Introdu un link și apasă „Verifică” pentru detalii.", previewCard);
-    m_titleLabel->setObjectName("previewTitle");
+    auto* metaCol = new QVBoxLayout();
+    m_titleLabel = new QLabel(QStringLiteral("Introdu un link și apasă „Info”"), linkCard);
+    m_titleLabel->setObjectName(QStringLiteral("videoTitle"));
     m_titleLabel->setWordWrap(true);
+    m_metaLabel = new QLabel(linkCard);
+    m_metaLabel->setObjectName(QStringLiteral("appSubtitle"));
+    metaCol->addWidget(m_titleLabel);
+    metaCol->addWidget(m_metaLabel);
+    metaCol->addStretch();
+    previewRow->addLayout(metaCol, 1);
+    linkLayout->addLayout(previewRow);
+    mainLayout->addWidget(linkCard);
 
-    auto* badgeRow = new QHBoxLayout();
-    badgeRow->setSpacing(8);
+    // Card Format & Salvare
+    auto* optCard = new QFrame(root);
+    optCard->setObjectName(QStringLiteral("card"));
+    auto* optLayout = new QVBoxLayout(optCard);
+    optLayout->setContentsMargins(16, 14, 16, 14);
+    optLayout->setSpacing(10);
 
-    m_platformBadge = new QLabel("", previewCard);
-    m_platformBadge->setObjectName("platformBadge");
-    m_platformBadge->setVisible(false);
-
-    m_metaLabel = new QLabel("Poți descărca direct sau poți adăuga mai multe linkuri în coadă.", previewCard);
-    m_metaLabel->setObjectName("metaText");
-    m_metaLabel->setWordWrap(true);
-
-    badgeRow->addWidget(m_platformBadge);
-    badgeRow->addWidget(m_metaLabel, 1);
-
-    infoCol->addWidget(m_titleLabel);
-    infoCol->addLayout(badgeRow);
-    infoCol->addStretch();
-
-    previewLayout->addWidget(m_thumbLabel);
-    previewLayout->addLayout(infoCol, 1);
-    root->addWidget(previewCard);
-
-    // Card 3: Setări
-    auto* settingsCard = new QFrame(central);
-    settingsCard->setObjectName("card");
-    auto* settingsLayout = new QVBoxLayout(settingsCard);
-    settingsLayout->setContentsMargins(18, 14, 18, 14);
-    settingsLayout->setSpacing(12);
-
-    // Rând Format + Calitate
-    auto* formatRow = new QHBoxLayout();
-    formatRow->setSpacing(12);
-
-    auto* formatSwitch = new QFrame(settingsCard);
-    formatSwitch->setObjectName("segmentedBox");
-    formatSwitch->setFixedHeight(42);
-    auto* switchLayout = new QHBoxLayout(formatSwitch);
-    switchLayout->setContentsMargins(4, 4, 4, 4);
-    switchLayout->setSpacing(4);
-
-    m_mp4Btn = new QPushButton("Video  MP4", formatSwitch);
-    m_mp4Btn->setObjectName("segBtn");
+    auto* fmtRow = new QHBoxLayout();
+    m_mp4Btn = new QPushButton(QStringLiteral("Video MP4"), optCard);
+    m_mp3Btn = new QPushButton(QStringLiteral("Audio MP3"), optCard);
     m_mp4Btn->setCheckable(true);
-    m_mp4Btn->setFixedHeight(34);
-    m_mp4Btn->setMinimumWidth(120);
-    m_mp4Btn->setCursor(Qt::PointingHandCursor);
-
-    m_mp3Btn = new QPushButton("Audio  MP3", formatSwitch);
-    m_mp3Btn->setObjectName("segBtn");
     m_mp3Btn->setCheckable(true);
-    m_mp3Btn->setFixedHeight(34);
-    m_mp3Btn->setMinimumWidth(120);
-    m_mp3Btn->setCursor(Qt::PointingHandCursor);
+    m_mp4Btn->setFixedHeight(36);
+    m_mp3Btn->setFixedHeight(36);
+    m_mp4Btn->setObjectName(QStringLiteral("segBtn"));
+    m_mp3Btn->setObjectName(QStringLiteral("segBtn"));
+    connect(m_mp4Btn, &QPushButton::clicked, this, [this]() { onFormatChanged(QStringLiteral("mp4")); });
+    connect(m_mp3Btn, &QPushButton::clicked, this, [this]() { onFormatChanged(QStringLiteral("mp3")); });
 
-    m_formatGroup = new QButtonGroup(this);
-    m_formatGroup->setExclusive(true);
-    m_formatGroup->addButton(m_mp4Btn);
-    m_formatGroup->addButton(m_mp3Btn);
+    m_qualityCombo = new QComboBox(optCard);
+    m_qualityCombo->setFixedHeight(36);
+    fmtRow->addWidget(m_mp4Btn);
+    fmtRow->addWidget(m_mp3Btn);
+    fmtRow->addSpacing(12);
+    fmtRow->addWidget(m_qualityCombo, 1);
+    optLayout->addLayout(fmtRow);
 
-    switchLayout->addWidget(m_mp4Btn);
-    switchLayout->addWidget(m_mp3Btn);
+    auto* dirRow = new QHBoxLayout();
+    m_outputEdit = new QLineEdit(m_config.outputDir, optCard);
+    m_outputEdit->setFixedHeight(36);
+    m_browseBtn = new QPushButton(QStringLiteral("Alege folder"), optCard);
+    m_browseBtn->setObjectName(QStringLiteral("pillBtn"));
+    m_browseBtn->setFixedHeight(36);
+    m_resetDirBtn = new QPushButton(QStringLiteral("Downloads"), optCard);
+    m_resetDirBtn->setObjectName(QStringLiteral("pillBtn"));
+    m_resetDirBtn->setFixedHeight(36);
+    connect(m_browseBtn, &QPushButton::clicked, this, &MainWindow::onBrowseOutput);
+    connect(m_resetDirBtn, &QPushButton::clicked, this, &MainWindow::onResetDownloads);
+    dirRow->addWidget(m_outputEdit, 1);
+    dirRow->addWidget(m_browseBtn);
+    dirRow->addWidget(m_resetDirBtn);
+    optLayout->addLayout(dirRow);
 
-    auto* qualityLabel = new QLabel("Calitate:", settingsCard);
-    qualityLabel->setObjectName("fieldLabel");
-    m_qualityCombo = new QComboBox(settingsCard);
-    m_qualityCombo->setMinimumWidth(220);
-    m_qualityCombo->setFixedHeight(40);
-
-    formatRow->addWidget(formatSwitch);
-    formatRow->addStretch();
-    formatRow->addWidget(qualityLabel);
-    formatRow->addWidget(m_qualityCombo);
-    settingsLayout->addLayout(formatRow);
-
-    auto* sep1 = new QFrame(settingsCard);
-    sep1->setObjectName("divider");
-    sep1->setFrameShape(QFrame::HLine);
-    settingsLayout->addWidget(sep1);
-
-    // Rând Opțiuni extra (Playlist, Subtitrări, Cookies)
     auto* extraRow = new QHBoxLayout();
-    extraRow->setSpacing(16);
-
-    m_playlistCheck = new QCheckBox("Descarcă tot playlist-ul", settingsCard);
-    m_playlistCheck->setCursor(Qt::PointingHandCursor);
-
-    m_subtitlesCheck = new QCheckBox("Subtitrări RO/EN", settingsCard);
-    m_subtitlesCheck->setCursor(Qt::PointingHandCursor);
-
-    m_cookiesBtn = new QPushButton("Cookies.txt (opțional)", settingsCard);
-    m_cookiesBtn->setObjectName("secondaryBtn");
+    m_playlistCheck = new QCheckBox(QStringLiteral("Playlist complet"), optCard);
+    m_subtitlesCheck = new QCheckBox(QStringLiteral("Subtitrări RO/EN"), optCard);
+    m_cookiesEdit = new QLineEdit(m_config.cookiesPath, optCard);
+    m_cookiesEdit->setPlaceholderText(QStringLiteral("cookies.txt (opțional)"));
+    m_cookiesEdit->setFixedHeight(32);
+    m_cookiesBtn = new QPushButton(QStringLiteral("Cookies"), optCard);
+    m_cookiesBtn->setObjectName(QStringLiteral("pillBtn"));
     m_cookiesBtn->setFixedHeight(32);
-    m_cookiesBtn->setCursor(Qt::PointingHandCursor);
-
-    m_clearCookiesBtn = new QPushButton("✕", settingsCard);
-    m_clearCookiesBtn->setObjectName("iconBtn");
-    m_clearCookiesBtn->setToolTip("Elimină fișierul cookies.txt");
-    m_clearCookiesBtn->setFixedSize(32, 32);
-    m_clearCookiesBtn->setVisible(false);
-    m_clearCookiesBtn->setCursor(Qt::PointingHandCursor);
-
+    connect(m_cookiesBtn, &QPushButton::clicked, this, &MainWindow::onBrowseCookies);
     extraRow->addWidget(m_playlistCheck);
     extraRow->addWidget(m_subtitlesCheck);
-    extraRow->addStretch();
+    extraRow->addSpacing(8);
+    extraRow->addWidget(m_cookiesEdit, 1);
     extraRow->addWidget(m_cookiesBtn);
-    extraRow->addWidget(m_clearCookiesBtn);
-    settingsLayout->addLayout(extraRow);
+    optLayout->addLayout(extraRow);
 
-    auto* sep2 = new QFrame(settingsCard);
-    sep2->setObjectName("divider");
-    sep2->setFrameShape(QFrame::HLine);
-    settingsLayout->addWidget(sep2);
+    auto* cutRow = new QHBoxLayout();
+    m_cutCheck = new QCheckBox(QStringLiteral("Taie doar o secvență"), optCard);
+    auto makeTimeEdit = [optCard](const QTime& value) {
+        auto* edit = new QTimeEdit(value, optCard);
+        edit->setDisplayFormat(QStringLiteral("HH:mm:ss"));
+        edit->setButtonSymbols(QAbstractSpinBox::NoButtons);
+        edit->setAlignment(Qt::AlignCenter);
+        edit->setFixedSize(100, 32);
+        return edit;
+        };
+    m_startEdit = makeTimeEdit(QTime(0, 0, 0));
+    m_endEdit = makeTimeEdit(QTime(0, 1, 0));
+    cutRow->addWidget(m_cutCheck);
+    cutRow->addSpacing(8);
+    cutRow->addWidget(new QLabel(QStringLiteral("Start:"), optCard));
+    cutRow->addWidget(m_startEdit);
+    cutRow->addWidget(new QLabel(QStringLiteral("Finish:"), optCard));
+    cutRow->addWidget(m_endEdit);
+    cutRow->addStretch();
+    optLayout->addLayout(cutRow);
 
-    // Rând Secvență Start / Finish
-    auto* sectionRow = new QHBoxLayout();
-    sectionRow->setSpacing(10);
+    mainLayout->addWidget(optCard);
 
-    m_sectionCheck = new QCheckBox("Taie doar o secvență", settingsCard);
-    m_sectionCheck->setCursor(Qt::PointingHandCursor);
+    // Card Coadă
+    auto* queueCard = new QFrame(root);
+    queueCard->setObjectName(QStringLiteral("card"));
+    auto* qLayout = new QVBoxLayout(queueCard);
+    qLayout->setContentsMargins(16, 12, 16, 12);
+    qLayout->setSpacing(8);
 
-    auto* startLabel = new QLabel("Start", settingsCard);
-    startLabel->setObjectName("fieldLabel");
-    m_startEdit = new QLineEdit(settingsCard);
-    m_startEdit->setPlaceholderText("00:00:00");
-    m_startEdit->setFixedSize(98, 36);
-    m_startEdit->setAlignment(Qt::AlignCenter);
-    m_startEdit->setEnabled(false);
+    auto* qHeader = new QHBoxLayout();
+    qHeader->addWidget(new QLabel(QStringLiteral("Coadă descărcare"), queueCard), 1);
+    m_removeQueueBtn = new QPushButton(QStringLiteral("Șterge selectat"), queueCard);
+    m_removeQueueBtn->setObjectName(QStringLiteral("pillBtn"));
+    m_removeQueueBtn->setFixedHeight(28);
+    m_clearQueueBtn = new QPushButton(QStringLiteral("Golește"), queueCard);
+    m_clearQueueBtn->setObjectName(QStringLiteral("pillBtn"));
+    m_clearQueueBtn->setFixedHeight(28);
+    connect(m_removeQueueBtn, &QPushButton::clicked, this, &MainWindow::onRemoveQueueItem);
+    connect(m_clearQueueBtn, &QPushButton::clicked, this, &MainWindow::onClearQueue);
+    qHeader->addWidget(m_removeQueueBtn);
+    qHeader->addWidget(m_clearQueueBtn);
+    qLayout->addLayout(qHeader);
 
-    auto* arrowLabel = new QLabel("→", settingsCard);
-    arrowLabel->setObjectName("metaText");
+    m_queueList = new QListWidget(queueCard);
+    m_queueList->setFixedHeight(96);
+    qLayout->addWidget(m_queueList);
+    mainLayout->addWidget(queueCard);
 
-    auto* endLabel = new QLabel("Finish", settingsCard);
-    endLabel->setObjectName("fieldLabel");
-    m_endEdit = new QLineEdit(settingsCard);
-    m_endEdit->setPlaceholderText("00:01:30");
-    m_endEdit->setFixedSize(98, 36);
-    m_endEdit->setAlignment(Qt::AlignCenter);
-    m_endEdit->setEnabled(false);
-
-    auto* hintLabel = new QLabel("MM:SS sau HH:MM:SS", settingsCard);
-    hintLabel->setObjectName("hintText");
-
-    sectionRow->addWidget(m_sectionCheck);
-    sectionRow->addStretch();
-    sectionRow->addWidget(startLabel);
-    sectionRow->addWidget(m_startEdit);
-    sectionRow->addWidget(arrowLabel);
-    sectionRow->addWidget(endLabel);
-    sectionRow->addWidget(m_endEdit);
-    sectionRow->addSpacing(4);
-    sectionRow->addWidget(hintLabel);
-    settingsLayout->addLayout(sectionRow);
-
-    auto* sep3 = new QFrame(settingsCard);
-    sep3->setObjectName("divider");
-    sep3->setFrameShape(QFrame::HLine);
-    settingsLayout->addWidget(sep3);
-
-    // Rând Folder salvare
-    auto* folderRow = new QHBoxLayout();
-    folderRow->setSpacing(8);
-
-    auto* folderLabel = new QLabel("Salvează în:", settingsCard);
-    folderLabel->setObjectName("fieldLabel");
-
-    m_folderEdit = new QLineEdit(settingsCard);
-    m_folderEdit->setReadOnly(true);
-    m_folderEdit->setFixedHeight(36);
-
-    m_defaultFolderBtn = new QPushButton("Downloads", settingsCard);
-    m_defaultFolderBtn->setObjectName("secondaryBtn");
-    m_defaultFolderBtn->setToolTip("Setează automat folderul implicit Downloads");
-    m_defaultFolderBtn->setFixedHeight(36);
-    m_defaultFolderBtn->setCursor(Qt::PointingHandCursor);
-
-    m_browseBtn = new QPushButton("Alege", settingsCard);
-    m_browseBtn->setObjectName("secondaryBtn");
-    m_browseBtn->setFixedHeight(36);
-    m_browseBtn->setCursor(Qt::PointingHandCursor);
-
-    m_openFolderBtn = new QPushButton("Deschide", settingsCard);
-    m_openFolderBtn->setObjectName("secondaryBtn");
-    m_openFolderBtn->setFixedHeight(36);
-    m_openFolderBtn->setCursor(Qt::PointingHandCursor);
-
-    folderRow->addWidget(folderLabel);
-    folderRow->addWidget(m_folderEdit, 1);
-    folderRow->addWidget(m_defaultFolderBtn);
-    folderRow->addWidget(m_browseBtn);
-    folderRow->addWidget(m_openFolderBtn);
-    settingsLayout->addLayout(folderRow);
-
-    root->addWidget(settingsCard);
-
-    // Card 4: Coadă de descărcări (vizibil când are elemente)
-    m_queueCard = new QFrame(central);
-    m_queueCard->setObjectName("card");
-    auto* queueLayout = new QVBoxLayout(m_queueCard);
-    queueLayout->setContentsMargins(18, 12, 18, 12);
-    queueLayout->setSpacing(6);
-
-    auto* queueHeader = new QHBoxLayout();
-    m_queueTitle = new QLabel("COADĂ DE DESCĂRCĂRI (0)", m_queueCard);
-    m_queueTitle->setObjectName("sectionLabel");
-    m_clearQueueBtn = new QPushButton("Golește coada", m_queueCard);
-    m_clearQueueBtn->setObjectName("ghostBtn");
-    m_clearQueueBtn->setFixedHeight(26);
-    m_clearQueueBtn->setCursor(Qt::PointingHandCursor);
-
-    queueHeader->addWidget(m_queueTitle, 1);
-    queueHeader->addWidget(m_clearQueueBtn);
-
-    m_queueList = new QListWidget(m_queueCard);
-    m_queueList->setObjectName("queueList");
-    m_queueList->setMaximumHeight(88);
-
-    queueLayout->addLayout(queueHeader);
-    queueLayout->addWidget(m_queueList);
-    root->addWidget(m_queueCard);
-
-    root->addStretch(1);
-
-    // Progres & status
-    auto* statusRow = new QHBoxLayout();
-    m_statusLabel = new QLabel("Gata de descărcare.", central);
-    m_statusLabel->setObjectName("statusText");
-    m_speedLabel = new QLabel("", central);
-    m_speedLabel->setObjectName("metaText");
-
-    statusRow->addWidget(m_statusLabel, 1);
-    statusRow->addWidget(m_speedLabel);
-    root->addLayout(statusRow);
-
-    m_progressBar = new QProgressBar(central);
+    // Progres & Acțiuni
+    m_progressBar = new QProgressBar(root);
     m_progressBar->setRange(0, 100);
     m_progressBar->setValue(0);
-    m_progressBar->setTextVisible(false);
     m_progressBar->setFixedHeight(10);
-    root->addWidget(m_progressBar);
+    m_progressBar->setTextVisible(false);
+    mainLayout->addWidget(m_progressBar);
 
-    // Acțiuni principale
     auto* actionRow = new QHBoxLayout();
-    actionRow->setSpacing(10);
-
-    m_addQueueBtn = new QPushButton("+ Coadă", central);
-    m_addQueueBtn->setObjectName("secondaryBtn");
-    m_addQueueBtn->setFixedHeight(44);
-    m_addQueueBtn->setMinimumWidth(112);
-    m_addQueueBtn->setCursor(Qt::PointingHandCursor);
-
-    m_downloadBtn = new QPushButton("Descarcă", central);
-    m_downloadBtn->setObjectName("primaryBtn");
-    m_downloadBtn->setFixedHeight(44);
-    m_downloadBtn->setCursor(Qt::PointingHandCursor);
-
-    m_cancelBtn = new QPushButton("Anulează", central);
-    m_cancelBtn->setObjectName("cancelBtn");
-    m_cancelBtn->setFixedHeight(44);
-    m_cancelBtn->setMinimumWidth(120);
+    m_statusLabel = new QLabel(QStringLiteral("Pregătit."), root);
+    m_statusLabel->setObjectName(QStringLiteral("appSubtitle"));
+    m_cancelBtn = new QPushButton(QStringLiteral("Anulează"), root);
+    m_cancelBtn->setObjectName(QStringLiteral("pillBtn"));
+    m_cancelBtn->setFixedHeight(40);
     m_cancelBtn->setEnabled(false);
-    m_cancelBtn->setCursor(Qt::PointingHandCursor);
-
-    actionRow->addWidget(m_addQueueBtn);
-    actionRow->addWidget(m_downloadBtn, 1);
+    m_downloadBtn = new QPushButton(QStringLiteral("Descarcă"), root);
+    m_downloadBtn->setObjectName(QStringLiteral("primaryBtn"));
+    m_downloadBtn->setFixedHeight(40);
+    m_downloadBtn->setMinimumWidth(140);
+    connect(m_cancelBtn, &QPushButton::clicked, this, &MainWindow::onCancel);
+    connect(m_downloadBtn, &QPushButton::clicked, this, &MainWindow::onDownloadNow);
+    actionRow->addWidget(m_statusLabel, 1);
     actionRow->addWidget(m_cancelBtn);
-    root->addLayout(actionRow);
+    actionRow->addWidget(m_downloadBtn);
+    mainLayout->addLayout(actionRow);
 
-    setCentralWidget(central);
+    onFormatChanged(m_format);
 }
 
-void MainWindow::applyStyleSheet() {
-    if (m_darkMode) {
-        setStyleSheet(R"(
-            QWidget#rootWidget { background-color: #111418; color: #eef2f6; }
-            QLabel#appTitle { font-size: 24px; font-weight: 700; color: #f8fafc; }
-            QLabel#appSubtitle { font-size: 12px; color: #8c96a6; }
-            QLabel#sectionLabel { font-size: 11px; font-weight: 700; color: #7e8899; letter-spacing: 0.7px; }
-            QLabel#fieldLabel { font-size: 13px; font-weight: 500; color: #c7d0dc; }
-            QLabel#metaText { font-size: 12px; color: #8c96a6; }
-            QLabel#hintText { font-size: 11px; color: #687385; }
-            QLabel#previewTitle { font-size: 15px; font-weight: 600; color: #f1f5f9; }
-            QLabel#platformBadge { background-color: #163322; color: #4ade80; border: none; border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 600; }
-            QLabel#statusText { font-size: 12px; font-weight: 500; color: #cbd5e1; }
-            QLabel#warningBanner { background-color: #3a2314; color: #fed7aa; border: 1px solid #7c3f1d; border-radius: 14px; padding: 10px 14px; font-size: 12px; }
-            QLabel#updateBanner { background-color: #163322; color: #bbf7d0; border: 1px solid #166534; border-radius: 14px; padding: 8px 14px; font-size: 12px; }
-            QFrame#card { background-color: #191e25; border: 1px solid #262e39; border-radius: 18px; }
-            QFrame#divider { background-color: #242b36; max-height: 1px; border: none; }
-            QLabel#thumbBox { background-color: #111418; color: #6b7688; border: 1px solid #262e39; border-radius: 12px; font-size: 12px; }
-            QLineEdit { background-color: #111418; color: #f1f5f9; border: 1px solid transparent; border-radius: 12px; padding: 4px 14px; font-size: 13px; selection-background-color: #16a34a; selection-color: #ffffff; }
-            QLineEdit:hover { background-color: #141920; }
-            QLineEdit:focus { background-color: #0e1217; border: 1.5px solid #22c55e; }
-            QLineEdit:disabled { background-color: #151920; color: #596374; border: 1px solid #202631; }
-            QComboBox { background-color: #111418; color: #e5e9f0; border: 1px solid #262e39; border-radius: 12px; padding: 2px 14px; font-size: 13px; font-weight: 500; }
-            QComboBox:hover { border-color: #364152; }
-            QComboBox::drop-down { border: none; width: 26px; }
-            QComboBox QAbstractItemView { background-color: #191e25; color: #eef2f6; border: 1px solid #262e39; border-radius: 12px; padding: 4px; selection-background-color: #163322; selection-color: #4ade80; outline: 0; }
-            QFrame#segmentedBox { background-color: #111418; border: none; border-radius: 17px; }
-            QPushButton#segBtn { background-color: transparent; color: #8c96a6; border: none; border-radius: 14px; font-size: 13px; font-weight: 600; padding: 0px 14px; }
-            QPushButton#segBtn:hover { color: #f1f5f9; }
-            QPushButton#segBtn:checked { background-color: #252d39; color: #f8fafc; border: 1px solid #323c4c; }
-            QCheckBox { color: #d6dce6; font-size: 13px; font-weight: 500; spacing: 8px; }
-            QCheckBox::indicator { width: 17px; height: 17px; border-radius: 6px; border: 1.5px solid #414c5f; background-color: #111418; }
-            QCheckBox::indicator:checked { background-color: #16a34a; border-color: #16a34a; }
-            QListWidget#queueList { background-color: #111418; color: #cbd5e1; border: 1px solid #262e39; border-radius: 10px; padding: 4px; font-size: 12px; }
-            QPushButton#primaryBtn { background-color: #16a34a; color: #ffffff; border: none; border-radius: 22px; font-size: 14px; font-weight: 600; padding: 0px 24px; }
-            QPushButton#primaryBtn:hover { background-color: #15803d; }
-            QPushButton#primaryBtn:pressed { background-color: #166534; }
-            QPushButton#primaryBtn:disabled { background-color: #232a35; color: #5f697a; }
-            QPushButton#accentBtn { background-color: #163322; color: #4ade80; border: none; border-radius: 18px; font-size: 13px; font-weight: 600; padding: 0px 18px; }
-            QPushButton#accentBtn:hover { background-color: #1c422c; }
-            QPushButton#accentBtn:disabled { background-color: #202631; color: #596374; }
-            QPushButton#secondaryBtn, QPushButton#iconBtn { background-color: #232a35; color: #e2e8f0; border: none; border-radius: 18px; font-size: 13px; font-weight: 500; padding: 0px 14px; }
-            QPushButton#secondaryBtn:hover, QPushButton#iconBtn:hover { background-color: #2d3644; }
-            QPushButton#secondaryBtn:disabled, QPushButton#iconBtn:disabled { background-color: #191e25; color: #525b6b; }
-            QPushButton#ghostBtn { background-color: #191e25; color: #c7d0dc; border: 1px solid #2c3543; border-radius: 16px; font-size: 12px; font-weight: 500; padding: 0px 12px; }
-            QPushButton#ghostBtn:hover { background-color: #222933; border-color: #3d485b; }
-            QPushButton#cancelBtn { background-color: #361d21; color: #fca5a5; border: none; border-radius: 22px; font-size: 13px; font-weight: 600; padding: 0px 20px; }
-            QPushButton#cancelBtn:hover:enabled { background-color: #4a2429; }
-            QPushButton#cancelBtn:disabled { background-color: #1c222b; color: #525b6b; }
-            QProgressBar { background-color: #232a35; border: none; border-radius: 5px; }
-            QProgressBar::chunk { background-color: #22c55e; border-radius: 5px; }
-        )");
-        return;
-    }
+void MainWindow::applyTheme(bool dark)
+{
+    m_config.darkMode = dark;
+    m_themeBtn->setText(dark ? QStringLiteral("Mod luminos") : QStringLiteral("Mod întunecat"));
 
-    setStyleSheet(R"(
-        QWidget#rootWidget { background-color: #f4f6fa; color: #111827; }
-        QLabel#appTitle { font-size: 24px; font-weight: 700; color: #0f172a; }
-        QLabel#appSubtitle { font-size: 12px; color: #6b7280; }
-        QLabel#sectionLabel { font-size: 11px; font-weight: 700; color: #6b7280; letter-spacing: 0.7px; }
-        QLabel#fieldLabel { font-size: 13px; font-weight: 500; color: #374151; }
-        QLabel#metaText { font-size: 12px; color: #6b7280; }
-        QLabel#hintText { font-size: 11px; color: #9ca3af; }
-        QLabel#previewTitle { font-size: 15px; font-weight: 600; color: #111827; }
-        QLabel#platformBadge { background-color: #dcfce7; color: #15803d; border: none; border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 600; }
-        QLabel#statusText { font-size: 12px; font-weight: 500; color: #374151; }
-        QLabel#warningBanner { background-color: #fff4e5; color: #9a4a00; border: 1px solid #ffd8a8; border-radius: 14px; padding: 10px 14px; font-size: 12px; }
-        QLabel#updateBanner { background-color: #ecfdf5; color: #166534; border: 1px solid #bbf7d0; border-radius: 14px; padding: 8px 14px; font-size: 12px; }
-        QFrame#card { background-color: #ffffff; border: 1px solid #e5e8ef; border-radius: 18px; }
-        QFrame#divider { background-color: #eef0f5; max-height: 1px; border: none; }
-        QLabel#thumbBox { background-color: #f1f3f7; color: #9ca3af; border: 1px solid #e5e8ef; border-radius: 12px; font-size: 12px; }
-        QLineEdit { background-color: #f4f6fa; color: #111827; border: 1px solid transparent; border-radius: 12px; padding: 4px 14px; font-size: 13px; selection-background-color: #16a34a; selection-color: #ffffff; }
-        QLineEdit:hover { background-color: #edf0f6; }
-        QLineEdit:focus { background-color: #ffffff; border: 1.5px solid #16a34a; }
-        QLineEdit:disabled { background-color: #f3f4f6; color: #9ca3af; border: 1px solid #ebedf2; }
-        QComboBox { background-color: #f4f6fa; color: #111827; border: 1px solid #e5e8ef; border-radius: 12px; padding: 2px 14px; font-size: 13px; font-weight: 500; }
-        QComboBox:hover { background-color: #edf0f6; }
-        QComboBox::drop-down { border: none; width: 26px; }
-        QComboBox QAbstractItemView { background-color: #ffffff; color: #111827; border: 1px solid #e5e8ef; border-radius: 12px; padding: 4px; selection-background-color: #dcfce7; selection-color: #15803d; outline: 0; }
-        QFrame#segmentedBox { background-color: #edf0f5; border: none; border-radius: 17px; }
-        QPushButton#segBtn { background-color: transparent; color: #6b7280; border: none; border-radius: 14px; font-size: 13px; font-weight: 600; padding: 0px 14px; }
-        QPushButton#segBtn:hover { color: #111827; }
-        QPushButton#segBtn:checked { background-color: #ffffff; color: #111827; border: 1px solid #e2e6ee; }
-        QCheckBox { color: #1f2937; font-size: 13px; font-weight: 500; spacing: 8px; }
-        QCheckBox::indicator { width: 17px; height: 17px; border-radius: 6px; border: 1.5px solid #cbd5e1; background-color: #ffffff; }
-        QCheckBox::indicator:checked { background-color: #16a34a; border-color: #16a34a; }
-        QListWidget#queueList { background-color: #f4f6fa; color: #374151; border: 1px solid #e5e8ef; border-radius: 10px; padding: 4px; font-size: 12px; }
-        QPushButton#primaryBtn { background-color: #16a34a; color: #ffffff; border: none; border-radius: 22px; font-size: 14px; font-weight: 600; padding: 0px 24px; }
-        QPushButton#primaryBtn:hover { background-color: #15803d; }
-        QPushButton#primaryBtn:pressed { background-color: #166534; }
-        QPushButton#primaryBtn:disabled { background-color: #e5e7eb; color: #9ca3af; }
-        QPushButton#accentBtn { background-color: #dcfce7; color: #15803d; border: none; border-radius: 18px; font-size: 13px; font-weight: 600; padding: 0px 18px; }
-        QPushButton#accentBtn:hover { background-color: #bbf7d0; }
-        QPushButton#accentBtn:disabled { background-color: #f3f4f6; color: #9ca3af; }
-        QPushButton#secondaryBtn, QPushButton#iconBtn { background-color: #f1f3f7; color: #1f2937; border: none; border-radius: 18px; font-size: 13px; font-weight: 500; padding: 0px 14px; }
-        QPushButton#secondaryBtn:hover, QPushButton#iconBtn:hover { background-color: #e6e9f0; }
-        QPushButton#secondaryBtn:disabled, QPushButton#iconBtn:disabled { background-color: #f3f4f6; color: #9ca3af; }
-        QPushButton#ghostBtn { background-color: #ffffff; color: #374151; border: 1px solid #e5e8ef; border-radius: 16px; font-size: 12px; font-weight: 500; padding: 0px 12px; }
-        QPushButton#ghostBtn:hover { background-color: #f8f9fc; border-color: #d1d5db; }
-        QPushButton#cancelBtn { background-color: #feecec; color: #d92d20; border: none; border-radius: 22px; font-size: 13px; font-weight: 600; padding: 0px 20px; }
-        QPushButton#cancelBtn:hover:enabled { background-color: #fcdcdc; }
-        QPushButton#cancelBtn:disabled { background-color: #f1f3f7; color: #a0a8b5; }
-        QProgressBar { background-color: #e6e9f0; border: none; border-radius: 5px; }
-        QProgressBar::chunk { background-color: #16a34a; border-radius: 5px; }
-    )");
-}
+    const QString bg = dark ? "#121614" : "#f3f5f4";
+    const QString card = dark ? "#1a201d" : "#ffffff";
+    const QString border = dark ? "#2c3531" : "#dde3e0";
+    const QString text = dark ? "#e8eeeb" : "#17201b";
+    const QString muted = dark ? "#94a39b" : "#64716a";
+    const QString field = dark ? "#141917" : "#f9faf9";
+    const QString hover = dark ? "#252e29" : "#edf1ef";
+    const QString accent = dark ? "#2f9e62" : "#177a47";
+    const QString accentHover = dark ? "#37b071" : "#126238";
 
-void MainWindow::applyConnections() {
-    connect(m_themeBtn, &QPushButton::clicked, this, &MainWindow::onToggleThemeClicked);
-    connect(m_pasteBtn, &QPushButton::clicked, this, &MainWindow::onPasteClicked);
-    connect(m_clearBtn, &QPushButton::clicked, this, &MainWindow::onClearClicked);
-    connect(m_checkBtn, &QPushButton::clicked, this, &MainWindow::onCheckClicked);
-    connect(m_urlEdit, &QLineEdit::returnPressed, this, &MainWindow::onCheckClicked);
+    QPalette p;
+    p.setColor(QPalette::Window, QColor(bg));
+    p.setColor(QPalette::WindowText, QColor(text));
+    p.setColor(QPalette::Base, QColor(field));
+    p.setColor(QPalette::Text, QColor(text));
+    p.setColor(QPalette::Button, QColor(card));
+    p.setColor(QPalette::ButtonText, QColor(text));
+    p.setColor(QPalette::PlaceholderText, QColor(muted));
+    p.setColor(QPalette::Highlight, QColor(accent));
+    p.setColor(QPalette::HighlightedText, Qt::white);
+    qApp->setPalette(p);
 
-    connect(m_mp4Btn, &QPushButton::toggled, this, &MainWindow::onFormatChanged);
-    connect(m_qualityCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onQualityChanged);
-    connect(m_defaultFolderBtn, &QPushButton::clicked, this, &MainWindow::onResetDownloadsClicked);
-    connect(m_browseBtn, &QPushButton::clicked, this, &MainWindow::onBrowseFolderClicked);
-    connect(m_cookiesBtn, &QPushButton::clicked, this, &MainWindow::onCookiesClicked);
-    connect(m_clearCookiesBtn, &QPushButton::clicked, this, &MainWindow::onClearCookiesClicked);
-
-    connect(m_playlistCheck, &QCheckBox::toggled, this, [this](bool checked) {
-        if (checked && m_sectionCheck->isChecked()) {
-            m_sectionCheck->setChecked(false);
+    setStyleSheet(QStringLiteral(R"(
+        QWidget { font-family: "Segoe UI"; font-size: 13px; color: %4; }
+        QMainWindow, QScrollArea, QScrollArea > QWidget > QWidget { background: %1; }
+        QLabel, QCheckBox { background: transparent; }
+        QCheckBox { spacing: 8px; }
+        QCheckBox::indicator {
+            width: 16px; height: 16px; background: %6;
+            border: 2px solid %5; border-radius: 4px;
         }
-        m_sectionCheck->setEnabled(!checked && m_downloadBtn->isEnabled());
-        });
-
-    connect(m_sectionCheck, &QCheckBox::toggled, this, [this](bool checked) {
-        m_startEdit->setEnabled(checked && m_downloadBtn->isEnabled());
-        m_endEdit->setEnabled(checked && m_downloadBtn->isEnabled());
-        if (checked && m_startEdit->text().trimmed().isEmpty()) {
-            m_startEdit->setText("00:00:00");
+        QCheckBox::indicator:hover { border-color: %8; }
+        QCheckBox::indicator:checked {
+            background: %8; border-color: %8; image: url("%10");
         }
-        });
 
-    connect(m_addQueueBtn, &QPushButton::clicked, this, &MainWindow::onAddToQueueClicked);
-    connect(m_clearQueueBtn, &QPushButton::clicked, this, &MainWindow::onClearQueueClicked);
-    connect(m_downloadBtn, &QPushButton::clicked, this, &MainWindow::onDownloadClicked);
-    connect(m_cancelBtn, &QPushButton::clicked, this, &MainWindow::onCancelClicked);
-    connect(m_openFolderBtn, &QPushButton::clicked, this, &MainWindow::onOpenFolderClicked);
-    connect(m_updateBtn, &QPushButton::clicked, this, &MainWindow::onUpdateEngineClicked);
+        #card, #banner { background: %2; border: 1px solid %3; border-radius: 12px; }
+        #banner { border-left: 4px solid %8; }
+        #appTitle { font-size: 22px; font-weight: 600; }
+        #appSubtitle { color: %5; font-size: 12px; }
+        #videoTitle { font-size: 15px; font-weight: 600; }
+        #thumbBox { background: %6; border-radius: 8px; color: %5; }
 
-    connect(m_downloader, &Downloader::infoReady, this, &MainWindow::onInfoReady);
-    connect(m_downloader, &Downloader::progressChanged, this, &MainWindow::onProgressChanged);
-    connect(m_downloader, &Downloader::processingChanged, this, &MainWindow::onProcessingChanged);
-    connect(m_downloader, &Downloader::statusChanged, this, &MainWindow::onStatusChanged);
-    connect(m_downloader, &Downloader::downloadFinished, this, &MainWindow::onDownloadFinished);
-    connect(m_downloader, &Downloader::updateFinished, this, &MainWindow::onUpdateFinished);
-    connect(m_downloader, &Downloader::toolsInstallFinished, this, &MainWindow::onToolsInstallFinished);
-    connect(m_downloader, &Downloader::errorOccurred, this, &MainWindow::onErrorOccurred);
+        QLineEdit, QTimeEdit, QComboBox, QListWidget {
+            background: %6; border: 1px solid %3; border-radius: 8px; padding: 2px 10px;
+        }
+        QLineEdit:focus, QTimeEdit:focus, QComboBox:focus { border-color: %8; }
+        QComboBox::drop-down { border: none; width: 28px; }
+
+        QPushButton {
+            background: %2; border: 1px solid %3; border-radius: 8px;
+            padding: 0 14px; min-height: 26px;
+        }
+        QPushButton:hover { background: %7; }
+        QPushButton:disabled { color: %5; }
+        #segBtn:checked, #primaryBtn {
+            background: %8; border-color: %8; color: white; font-weight: 600;
+        }
+        #primaryBtn:hover { background: %9; }
+        #primaryBtn:disabled { background: %3; border-color: %3; color: %5; }
+
+        QProgressBar { background: %3; border: none; border-radius: 5px; }
+        QProgressBar::chunk { background: %8; border-radius: 5px; }
+    )").arg(bg, card, border, text, muted, field, hover, accent, accentHover, checkIconPath()));
 }
 
-void MainWindow::loadSettings() {
-    m_loadingSettings = true;
-
-    m_folderEdit->setText(Config::outputDir());
-    m_cookiesPath = Config::cookiesPath();
-    updateCookiesButton();
-
-    if (Config::format() == "mp3") {
-        m_mp3Btn->setChecked(true);
-    }
-    else {
-        m_mp4Btn->setChecked(true);
-    }
-    populateQualityCombo();
-    m_subtitlesCheck->setEnabled(m_mp4Btn->isChecked());
-
-    m_loadingSettings = false;
+void MainWindow::updateToolsBanner()
+{
+    m_toolsBanner->setVisible(!Downloader::toolsReady());
 }
 
-void MainWindow::updateCookiesButton() {
-    if (m_cookiesPath.isEmpty()) {
-        m_cookiesBtn->setText("Cookies.txt (opțional)");
-        m_clearCookiesBtn->setVisible(false);
-    }
-    else {
-        m_cookiesBtn->setText("Cookies: " + QFileInfo(m_cookiesPath).fileName());
-        m_clearCookiesBtn->setVisible(true);
-    }
+void MainWindow::onThemeToggled()
+{
+    applyTheme(!m_config.darkMode);
+    saveCurrentConfig();
 }
 
-void MainWindow::updateQueueVisibility() {
-    const int count = m_queue.size();
-    m_queueTitle->setText(QString("COADĂ DE DESCĂRCĂRI (%1)").arg(count));
-    m_queueCard->setVisible(count > 0);
-}
+void MainWindow::onFormatChanged(const QString& format)
+{
+    m_format = format;
+    const bool isMp3 = (format == QLatin1String("mp3"));
+    m_mp4Btn->setChecked(!isMp3);
+    m_mp3Btn->setChecked(isMp3);
 
-void MainWindow::refreshToolsBanner() {
-    m_downloader->refreshTools();
-
-    QStringList missing;
-    if (!m_downloader->hasYtDlp()) missing << "yt-dlp.exe";
-    if (!m_downloader->hasFfmpeg()) missing << "ffmpeg.exe";
-
-    if (missing.isEmpty()) {
-        m_warningLabel->setVisible(false);
-        return;
-    }
-
-    m_warningLabel->setText(
-        QString("Lipsesc: %1. Repornește aplicația cu internet activ pentru instalare automată.")
-        .arg(missing.join(" și "))
-    );
-    m_warningLabel->setVisible(true);
-}
-
-void MainWindow::populateQualityCombo() {
-    m_qualityCombo->blockSignals(true);
     m_qualityCombo->clear();
-
-    if (m_mp3Btn->isChecked()) {
-        m_qualityCombo->addItem("192 kbps (recomandat)", "192");
-        m_qualityCombo->addItem("320 kbps (calitate maximă)", "320");
-        m_qualityCombo->addItem("128 kbps (fișier mic)", "128");
-        const int idx = m_qualityCombo->findData(Config::audioBitrate());
-        m_qualityCombo->setCurrentIndex(idx >= 0 ? idx : 0);
+    if (isMp3) {
+        m_qualityCombo->addItem(QStringLiteral("320 kbps (cea mai bună)"), QStringLiteral("320"));
+        m_qualityCombo->addItem(QStringLiteral("192 kbps (standard)"), QStringLiteral("192"));
+        m_qualityCombo->addItem(QStringLiteral("128 kbps (compact)"), QStringLiteral("128"));
+        const int idx = m_qualityCombo->findData(m_config.audioBitrate);
+        if (idx >= 0) m_qualityCombo->setCurrentIndex(idx);
     }
     else {
-        m_qualityCombo->addItem("Cea mai bună (compatibilă)", "best");
-        m_qualityCombo->addItem("1080p Full HD", "1080");
-        m_qualityCombo->addItem("720p HD", "720");
-        m_qualityCombo->addItem("480p SD", "480");
-        const int idx = m_qualityCombo->findData(Config::videoQuality());
-        m_qualityCombo->setCurrentIndex(idx >= 0 ? idx : 0);
+        m_qualityCombo->addItem(QStringLiteral("Cea mai bună calitate"), QStringLiteral("best"));
+        m_qualityCombo->addItem(QStringLiteral("1080p Full HD"), QStringLiteral("1080"));
+        m_qualityCombo->addItem(QStringLiteral("720p HD"), QStringLiteral("720"));
+        m_qualityCombo->addItem(QStringLiteral("480p SD"), QStringLiteral("480"));
+        const int idx = m_qualityCombo->findData(m_config.videoQuality);
+        if (idx >= 0) m_qualityCombo->setCurrentIndex(idx);
     }
-
-    m_qualityCombo->blockSignals(false);
+    saveCurrentConfig();
 }
 
-void MainWindow::setControlsBusy(bool busy) {
-    m_urlEdit->setEnabled(!busy);
-    m_pasteBtn->setEnabled(!busy);
-    m_clearBtn->setEnabled(!busy);
-    m_checkBtn->setEnabled(!busy);
-    m_mp4Btn->setEnabled(!busy);
-    m_mp3Btn->setEnabled(!busy);
-    m_qualityCombo->setEnabled(!busy);
-    m_playlistCheck->setEnabled(!busy);
-    m_subtitlesCheck->setEnabled(!busy && m_mp4Btn->isChecked());
-    m_sectionCheck->setEnabled(!busy && !m_playlistCheck->isChecked());
-    m_startEdit->setEnabled(!busy && m_sectionCheck->isChecked() && !m_playlistCheck->isChecked());
-    m_endEdit->setEnabled(!busy && m_sectionCheck->isChecked() && !m_playlistCheck->isChecked());
-    m_defaultFolderBtn->setEnabled(!busy);
-    m_browseBtn->setEnabled(!busy);
-    m_cookiesBtn->setEnabled(!busy);
-    m_clearCookiesBtn->setEnabled(!busy);
-    m_addQueueBtn->setEnabled(!busy);
-    m_downloadBtn->setEnabled(!busy);
-    m_updateBtn->setEnabled(!busy);
-    m_cancelBtn->setEnabled(busy);
-}
-
-bool MainWindow::buildOptionsFromUi(DownloadOptions& outOpts, bool showValidationWarning) {
-    const QString url = m_urlEdit->text().trimmed();
-    if (url.isEmpty()) {
-        if (showValidationWarning) {
-            QMessageBox::information(this, "Link lipsă", "Te rog introdu sau lipește un link.");
-        }
-        return false;
-    }
-
-    outOpts.url = url;
-    outOpts.outputDir = m_folderEdit->text();
-    outOpts.format = m_mp3Btn->isChecked() ? "mp3" : "mp4";
-    if (outOpts.format == "mp3") {
-        outOpts.audioBitrate = m_qualityCombo->currentData().toString();
-    }
-    else {
-        outOpts.videoQuality = m_qualityCombo->currentData().toString();
-        outOpts.embedSubtitles = m_subtitlesCheck->isChecked();
-    }
-    outOpts.downloadPlaylist = m_playlistCheck->isChecked();
-    outOpts.cookiesPath = m_cookiesPath;
-
-    if (m_sectionCheck->isChecked() && !outOpts.downloadPlaylist) {
-        const QString startStr = m_startEdit->text().trimmed();
-        const QString endStr = m_endEdit->text().trimmed();
-        const int startSec = parseTimestampToSeconds(startStr);
-        const int endSec = parseTimestampToSeconds(endStr);
-
-        if (startSec < 0 || endSec < 0 || endSec <= startSec) {
-            if (showValidationWarning) {
-                QMessageBox::warning(
-                    this,
-                    "Secvență invalidă",
-                    "Introdu timpi valizi (MM:SS sau HH:MM:SS), iar Finish trebuie să fie mai mare decât Start."
-                );
-            }
-            return false;
-        }
-        outOpts.useSection = true;
-        outOpts.sectionStart = startStr;
-        outOpts.sectionEnd = endStr;
-    }
-
-    return true;
-}
-
-void MainWindow::onToggleThemeClicked() {
-    m_darkMode = !m_darkMode;
-    Config::setDarkMode(m_darkMode);
-    m_themeBtn->setText(m_darkMode ? "☀" : "☾");
-    applyStyleSheet();
-}
-
-void MainWindow::onPasteClicked() {
-    const QString text = QApplication::clipboard()->text().trimmed();
-    if (!text.isEmpty()) {
-        m_urlEdit->setText(text);
+void MainWindow::onBrowseOutput()
+{
+    const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("Alege folderul de salvare"), m_outputEdit->text());
+    if (!dir.isEmpty()) {
+        m_outputEdit->setText(dir);
+        saveCurrentConfig();
     }
 }
 
-void MainWindow::onClearClicked() {
-    m_urlEdit->clear();
-    m_titleLabel->setText("Introdu un link și apasă „Verifică” pentru detalii.");
-    m_platformBadge->clear();
-    m_platformBadge->setVisible(false);
-    m_metaLabel->setText("Poți descărca direct sau poți adăuga mai multe linkuri în coadă.");
-    m_thumbLabel->setPixmap(QPixmap());
-    m_thumbLabel->setText("Fără previzualizare");
-    m_sectionCheck->setChecked(false);
-    m_startEdit->clear();
-    m_endEdit->clear();
-    m_progressBar->setRange(0, 100);
-    m_progressBar->setValue(0);
-    m_statusLabel->setText("Gata de descărcare.");
-    m_speedLabel->clear();
+void MainWindow::onResetDownloads()
+{
+    m_outputEdit->setText(QStandardPaths::writableLocation(QStandardPaths::DownloadLocation));
+    saveCurrentConfig();
 }
 
-void MainWindow::onCheckClicked() {
-    refreshToolsBanner();
-    const QString url = m_urlEdit->text().trimmed();
-    if (url.isEmpty()) {
-        QMessageBox::information(this, "Link lipsă", "Te rog introdu sau lipește un link.");
-        return;
-    }
-
-    setControlsBusy(true);
-    m_speedLabel->clear();
-    m_downloader->fetchInfo(url, m_cookiesPath);
-}
-
-void MainWindow::onFormatChanged() {
-    if (m_loadingSettings) {
-        return;
-    }
-    const bool isMp3 = m_mp3Btn->isChecked();
-    Config::setFormat(isMp3 ? "mp3" : "mp4");
-    m_subtitlesCheck->setEnabled(!isMp3 && m_downloadBtn->isEnabled());
-    populateQualityCombo();
-}
-
-void MainWindow::onQualityChanged() {
-    if (m_loadingSettings) {
-        return;
-    }
-    const QString value = m_qualityCombo->currentData().toString();
-    if (m_mp3Btn->isChecked()) {
-        Config::setAudioBitrate(value);
-    }
-    else {
-        Config::setVideoQuality(value);
-    }
-}
-
-void MainWindow::onResetDownloadsClicked() {
-    QString downloadsDir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
-    if (downloadsDir.isEmpty()) {
-        downloadsDir = QDir::homePath();
-    }
-    const QString nativePath = QDir::toNativeSeparators(downloadsDir);
-    m_folderEdit->setText(nativePath);
-    Config::setOutputDir(nativePath);
-    m_statusLabel->setText("Locația a fost resetată la Downloads.");
-}
-
-void MainWindow::onBrowseFolderClicked() {
-    const QString chosen = QFileDialog::getExistingDirectory(
-        this,
-        "Alege folderul de salvare",
-        m_folderEdit->text()
-    );
-    if (!chosen.isEmpty()) {
-        const QString nativePath = QDir::toNativeSeparators(chosen);
-        m_folderEdit->setText(nativePath);
-        Config::setOutputDir(nativePath);
-    }
-}
-
-void MainWindow::onCookiesClicked() {
-    const QString file = QFileDialog::getOpenFileName(
-        this,
-        "Selectează fișierul cookies.txt",
-        QString(),
-        "Cookies (*.txt);;Toate fișierele (*.*)"
-    );
+void MainWindow::onBrowseCookies()
+{
+    const QString file = QFileDialog::getOpenFileName(this, QStringLiteral("Alege fișierul cookies.txt"), QString(), QStringLiteral("Text (*.txt);;Toate (*.*)"));
     if (!file.isEmpty()) {
-        m_cookiesPath = QDir::toNativeSeparators(file);
-        Config::setCookiesPath(m_cookiesPath);
-        updateCookiesButton();
+        m_cookiesEdit->setText(file);
+        saveCurrentConfig();
     }
 }
 
-void MainWindow::onClearCookiesClicked() {
-    m_cookiesPath.clear();
-    Config::setCookiesPath("");
-    updateCookiesButton();
-}
-
-void MainWindow::onAddToQueueClicked() {
-    DownloadOptions opts;
-    if (!buildOptionsFromUi(opts, true)) {
+void MainWindow::onFetchInfo()
+{
+    const QString url = m_urlEdit->text().trimmed();
+    if (url.isEmpty()) {
         return;
     }
 
-    m_queue.append(opts);
-    const QString tag = opts.format.toUpper() + (opts.downloadPlaylist ? " [Playlist]" : "");
-    m_queueList->addItem(QString("[%1] %2").arg(tag, opts.url));
-    updateQueueVisibility();
+    if (m_infoCache.contains(url)) {
+        const VideoInfo& info = m_infoCache[url];
+        m_currentTitle = info.title;
+        m_titleLabel->setText(info.title.isEmpty() ? QStringLiteral("Fără titlu") : info.title);
+        QString meta = info.uploader;
+        if (!info.durationText.isEmpty()) {
+            meta += meta.isEmpty() ? info.durationText : QStringLiteral("  •  ") + info.durationText;
+            m_endEdit->setTime(QTime(0, 0).addSecs(info.durationSeconds));
+        }
+        m_metaLabel->setText(meta);
+        loadThumbnail(info.thumbnailUrl);
+        m_statusLabel->setText(QStringLiteral("Informații încărcate (din cache)."));
+        return;
+    }
 
-    m_urlEdit->clear();
-    m_sectionCheck->setChecked(false);
-    m_startEdit->clear();
-    m_endEdit->clear();
-    m_statusLabel->setText(QString("Adăugat în coadă (%1 total).").arg(m_queue.size()));
+    setBusyUi(true);
+    m_statusLabel->setText(QStringLiteral("Se încarcă informațiile..."));
+    m_downloader->fetchInfo(url, m_cookiesEdit->text().trimmed());
 }
 
-void MainWindow::onClearQueueClicked() {
+void MainWindow::loadThumbnail(const QString& url)
+{
+    if (m_thumbReply) {
+        m_thumbReply->abort();
+        m_thumbReply->deleteLater();
+        m_thumbReply = nullptr;
+    }
+
+    if (url.trimmed().isEmpty()) {
+        m_thumbLabel->setPixmap(QPixmap());
+        m_thumbLabel->setText(QStringLiteral("Fără previzualizare"));
+        return;
+    }
+
+    QNetworkReply* reply = m_net->get(QNetworkRequest(QUrl(url)));
+    m_thumbReply = reply;
+
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        if (reply != m_thumbReply) {
+            reply->deleteLater();
+            return;
+        }
+        if (reply->error() == QNetworkReply::NoError) {
+            QPixmap pm;
+            if (pm.loadFromData(reply->readAll())) {
+                m_thumbLabel->setPixmap(pm.scaled(m_thumbLabel->size(), Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation));
+                m_thumbLabel->setText(QString());
+            }
+        }
+        m_thumbReply = nullptr;
+        reply->deleteLater();
+        });
+}
+
+void MainWindow::checkForUpdates()
+{
+    QNetworkRequest req{ QUrl(QLatin1String(kLatestReleaseApi)) };
+    req.setRawHeader("User-Agent", "MediaDownloader");
+    QNetworkReply* reply = m_net->get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        if (reply->error() == QNetworkReply::NoError) {
+            const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
+            const QString tag = doc.object().value(QStringLiteral("tag_name")).toString();
+            const QString htmlUrl = doc.object().value(QStringLiteral("html_url")).toString();
+            QString cleanTag = tag;
+            if (cleanTag.startsWith(QLatin1Char('v'))) {
+                cleanTag.remove(0, 1);
+            }
+            const auto latest = QVersionNumber::fromString(cleanTag);
+            const auto current = QVersionNumber::fromString(QLatin1String(kAppVersion));
+            if (!latest.isNull() && latest > current && !htmlUrl.isEmpty()) {
+                m_updateLabel->setText(QStringLiteral("<a href=\"%1\" style=\"color:#16a34a;\">Actualizare %2 disponibilă</a>").arg(htmlUrl, tag));
+                m_updateLabel->setVisible(true);
+            }
+        }
+        reply->deleteLater();
+        });
+}
+
+DownloadOptions MainWindow::buildOptionsFromUi(const QString& urlOverride) const
+{
+    DownloadOptions opts;
+    opts.url = urlOverride.isEmpty() ? m_urlEdit->text().trimmed() : urlOverride;
+    opts.outputDir = m_outputEdit->text().trimmed();
+    opts.format = m_format;
+    opts.videoQuality = (m_format == QLatin1String("mp4")) ? m_qualityCombo->currentData().toString() : QStringLiteral("best");
+    opts.audioBitrate = (m_format == QLatin1String("mp3")) ? m_qualityCombo->currentData().toString() : QStringLiteral("192");
+    opts.cookiesPath = m_cookiesEdit->text().trimmed();
+    opts.isPlaylist = m_playlistCheck->isChecked();
+    opts.downloadSubtitles = m_subtitlesCheck->isChecked();
+    opts.useCut = m_cutCheck->isChecked();
+    opts.startTime = m_startEdit->time().toString(QStringLiteral("HH:mm:ss"));
+    opts.endTime = m_endEdit->time().toString(QStringLiteral("HH:mm:ss"));
+    opts.knownTitle = m_currentTitle;
+    return opts;
+}
+
+void MainWindow::onAddToQueue()
+{
+    const QString url = m_urlEdit->text().trimmed();
+    if (url.isEmpty()) {
+        return;
+    }
+    const DownloadOptions opts = buildOptionsFromUi(url);
+    m_queue.append(opts);
+    const QString label = QStringLiteral("[%1] %2").arg(opts.format.toUpper(), m_currentTitle.isEmpty() ? url : m_currentTitle);
+    m_queueList->addItem(label);
+    m_statusLabel->setText(QStringLiteral("Adăugat în coadă (%1).").arg(m_queue.size()));
+}
+
+void MainWindow::onRemoveQueueItem()
+{
+    const int row = m_queueList->currentRow();
+    if (row >= 0 && row < m_queue.size()) {
+        m_queue.removeAt(row);
+        delete m_queueList->takeItem(row);
+    }
+}
+
+void MainWindow::onClearQueue()
+{
     m_queue.clear();
     m_queueList->clear();
-    updateQueueVisibility();
 }
 
-void MainWindow::onDownloadClicked() {
-    refreshToolsBanner();
-
-    if (m_urlEdit->text().trimmed().isEmpty() && !m_queue.isEmpty()) {
+void MainWindow::onDownloadNow()
+{
+    saveCurrentConfig();
+    if (!m_queue.isEmpty()) {
         m_runningQueue = true;
-        startNextFromQueue();
+        setBusyUi(true);
+        processNextInQueue();
         return;
     }
 
-    DownloadOptions opts;
-    if (!buildOptionsFromUi(opts, true)) {
+    const QString url = m_urlEdit->text().trimmed();
+    if (url.isEmpty()) {
+        QMessageBox::information(this, QStringLiteral("Link lipsă"), QStringLiteral("Introdu un link video înainte de a descărca."));
         return;
     }
 
     m_runningQueue = false;
-    setControlsBusy(true);
-    m_progressBar->setRange(0, 100);
-    m_progressBar->setValue(0);
-    m_speedLabel->clear();
-    m_downloader->startDownload(opts);
+    setBusyUi(true);
+    m_downloader->startDownload(buildOptionsFromUi(url));
 }
 
-void MainWindow::startNextFromQueue() {
+void MainWindow::processNextInQueue()
+{
     if (m_queue.isEmpty()) {
         m_runningQueue = false;
-        setControlsBusy(false);
-        m_progressBar->setRange(0, 100);
-        m_progressBar->setValue(100);
-        m_speedLabel->clear();
-        m_statusLabel->setText("Toate descărcările din coadă s-au finalizat!");
-        QMessageBox::information(this, "Coadă finalizată", "Toate fișierele din coadă au fost descărcate.");
+        setBusyUi(false);
         return;
     }
-
     const DownloadOptions next = m_queue.takeFirst();
-    if (m_queueList->count() > 0) {
-        delete m_queueList->takeItem(0);
-    }
-    updateQueueVisibility();
-
-    setControlsBusy(true);
-    m_progressBar->setRange(0, 100);
-    m_progressBar->setValue(0);
-    m_speedLabel->clear();
+    delete m_queueList->takeItem(0);
     m_downloader->startDownload(next);
 }
 
-void MainWindow::onCancelClicked() {
+void MainWindow::onCancel()
+{
     m_runningQueue = false;
     m_downloader->cancel();
+    m_progressBar->setRange(0, 100);
+    m_progressBar->setValue(0);
+    setBusyUi(false);
+    m_statusLabel->setText(QStringLiteral("Anulat."));
 }
 
-void MainWindow::onOpenFolderClicked() {
-    QDesktopServices::openUrl(QUrl::fromLocalFile(m_folderEdit->text()));
+void MainWindow::onInstallTools()
+{
+    setBusyUi(true);
+    m_downloader->installTools();
 }
 
-void MainWindow::onUpdateEngineClicked() {
-    refreshToolsBanner();
-    setControlsBusy(true);
-    m_speedLabel->clear();
-    m_downloader->updateEngine();
-}
-
-void MainWindow::onInfoReady(const MediaInfo& info) {
-    setControlsBusy(false);
-
-    m_titleLabel->setText(info.title.isEmpty() ? "Titlu necunoscut" : info.title);
-
-    if (!info.platform.isEmpty()) {
-        m_platformBadge->setText(info.platform);
-        m_platformBadge->setVisible(true);
+void MainWindow::saveCurrentConfig()
+{
+    m_config.outputDir = m_outputEdit->text().trimmed();
+    m_config.format = m_format;
+    if (m_format == QLatin1String("mp4")) {
+        m_config.videoQuality = m_qualityCombo->currentData().toString();
     }
     else {
-        m_platformBadge->setVisible(false);
+        m_config.audioBitrate = m_qualityCombo->currentData().toString();
     }
-
-    QStringList metaParts;
-    if (info.durationSec > 0) {
-        metaParts << formatDuration(info.durationSec);
-        if (m_endEdit->text().trimmed().isEmpty()) {
-            m_endEdit->setText(formatDuration(info.durationSec));
-        }
-    }
-    if (!info.uploader.isEmpty()) {
-        metaParts << info.uploader;
-    }
-    m_metaLabel->setText(metaParts.join("  •  "));
-
-    if (!info.thumbnailUrl.isEmpty()) {
-        loadThumbnail(info.thumbnailUrl);
-    }
+    m_config.cookiesPath = m_cookiesEdit->text().trimmed();
+    saveConfig(m_config);
 }
 
-void MainWindow::loadThumbnail(const QString& url) {
-    QNetworkReply* reply = m_network->get(QNetworkRequest(QUrl(url)));
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
-        reply->deleteLater();
-        if (reply->error() != QNetworkReply::NoError) {
-            return;
-        }
-        QPixmap pixmap;
-        if (pixmap.loadFromData(reply->readAll())) {
-            m_thumbLabel->setText("");
-            m_thumbLabel->setPixmap(
-                pixmap.scaled(m_thumbLabel->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation)
-            );
-        }
-        });
-}
-
-void MainWindow::checkForAppUpdates() {
-    QNetworkRequest req{ QUrl(kLatestReleaseApi) };
-    req.setRawHeader("User-Agent", "MediaDownloader");
-    QNetworkReply* reply = m_network->get(req);
-
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
-        reply->deleteLater();
-        if (reply->error() != QNetworkReply::NoError) {
-            return;
-        }
-        const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
-        if (!doc.isObject()) {
-            return;
-        }
-        const QJsonObject obj = doc.object();
-        QString latestTag = obj.value("tag_name").toString().trimmed();
-        const QString htmlUrl = obj.value("html_url").toString().trimmed();
-        if (latestTag.startsWith('v', Qt::CaseInsensitive)) {
-            latestTag = latestTag.mid(1);
-        }
-
-        const QVersionNumber currentVer = QVersionNumber::fromString(kAppVersion);
-        const QVersionNumber latestVer = QVersionNumber::fromString(latestTag);
-
-        if (latestVer > currentVer && !htmlUrl.isEmpty()) {
-            m_updateBanner->setText(
-                QString("Versiune nouă disponibilă: <b>v%1</b> (ai v%2). <a href=\"%3\">Descarcă de pe GitHub Releases</a>")
-                .arg(latestTag, kAppVersion, htmlUrl)
-            );
-            m_updateBanner->setVisible(true);
-        }
-        });
-}
-
-void MainWindow::onProgressChanged(int percent, const QString& speed, const QString& eta) {
-    m_progressBar->setRange(0, 100);
-    m_progressBar->setValue(percent);
-
-    QStringList details;
-    details << QString("%1%").arg(percent);
-    if (!speed.isEmpty() && speed != "NA") details << speed;
-    if (!eta.isEmpty() && eta != "NA") details << ("ETA " + eta);
-    m_speedLabel->setText(details.join("  •  "));
-}
-
-void MainWindow::onProcessingChanged(bool active) {
-    if (active) {
-        m_progressBar->setRange(0, 0);
-        m_speedLabel->clear();
-    }
-    else {
-        m_progressBar->setRange(0, 100);
-    }
-}
-
-void MainWindow::onStatusChanged(const QString& message) {
-    m_statusLabel->setText(message);
-}
-
-void MainWindow::onDownloadFinished(bool success, const QString& message) {
-    m_progressBar->setRange(0, 100);
-    m_speedLabel->clear();
-
-    if (m_runningQueue && success) {
-        startNextFromQueue();
-        return;
-    }
-
-    m_runningQueue = false;
-    setControlsBusy(false);
-
-    if (success) {
-        QMessageBox::information(this, "Finalizat", message);
-    }
-    else if (!message.contains("anulată", Qt::CaseInsensitive)) {
-        QMessageBox::warning(this, "Eroare la descărcare", message);
-    }
-}
-
-void MainWindow::onUpdateFinished(bool success, const QString& message) {
-    m_progressBar->setRange(0, 100);
-    setControlsBusy(false);
-    if (success) {
-        QMessageBox::information(this, "Actualizare yt-dlp", message);
-    }
-    else {
-        QMessageBox::warning(this, "Eroare la actualizare", message);
-    }
-}
-
-void MainWindow::onToolsInstallFinished(bool success, const QString& message) {
-    m_progressBar->setRange(0, 100);
-    m_progressBar->setValue(success ? 100 : 0);
-    setControlsBusy(false);
-    refreshToolsBanner();
-
-    if (success) {
-        m_progressBar->setValue(0);
-        m_statusLabel->setText("Gata de descărcare!");
-        checkForAppUpdates();
-    }
-    else {
-        QMessageBox::warning(
-            this,
-            "Instalare automată eșuată",
-            "Nu s-au putut descărca automat yt-dlp / FFmpeg:\n" + message
-        );
-    }
-}
-
-void MainWindow::onErrorOccurred(const QString& message) {
-    m_progressBar->setRange(0, 100);
-    setControlsBusy(false);
-    m_statusLabel->setText("Eroare.");
-    m_speedLabel->clear();
-    QMessageBox::warning(this, "Atenție", message);
-}
-
-QString MainWindow::formatDuration(int seconds) {
-    const int hrs = seconds / 3600;
-    const int mins = (seconds % 3600) / 60;
-    const int secs = seconds % 60;
-
-    if (hrs > 0) {
-        return QString("%1:%2:%3")
-            .arg(hrs)
-            .arg(mins, 2, 10, QChar('0'))
-            .arg(secs, 2, 10, QChar('0'));
-    }
-    return QString("%1:%2")
-        .arg(mins)
-        .arg(secs, 2, 10, QChar('0'));
-}
-
-int MainWindow::parseTimestampToSeconds(const QString& text) {
-    const QString clean = text.trimmed();
-    if (clean.isEmpty()) {
-        return -1;
-    }
-
-    const QStringList parts = clean.split(':');
-    if (parts.size() < 1 || parts.size() > 3) {
-        return -1;
-    }
-
-    int total = 0;
-    for (int i = 0; i < parts.size(); ++i) {
-        bool ok = false;
-        const int value = parts[i].toInt(&ok);
-        if (!ok || value < 0) {
-            return -1;
-        }
-        if (parts.size() > 1 && i > 0 && value >= 60) {
-            return -1;
-        }
-        total = total * 60 + value;
-    }
-    return total;
+void MainWindow::setBusyUi(bool busy)
+{
+    m_downloadBtn->setEnabled(!busy);
+    m_infoBtn->setEnabled(!busy);
+    m_queueBtn->setEnabled(!busy);
+    m_installToolsBtn->setEnabled(!busy);
+    m_cancelBtn->setEnabled(busy);
 }

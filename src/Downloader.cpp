@@ -6,679 +6,757 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QStandardPaths>
-#include <QTimer>
-#include <cmath>
+
+namespace {
+
+    QString findExecutable(const QString& exeName)
+    {
+        const QString appDir = QCoreApplication::applicationDirPath();
+        const QStringList candidates = {
+            appDir + QLatin1String("/bin/") + exeName,
+            appDir + QLatin1Char('/') + exeName,
+            Downloader::appDataBinDir() + QLatin1Char('/') + exeName
+        };
+
+        for (const QString& path : candidates) {
+            if (QFileInfo::exists(path)) {
+                return QDir::toNativeSeparators(path);
+            }
+        }
+
+        const QString fromPath = QStandardPaths::findExecutable(exeName);
+        return fromPath.isEmpty() ? QString() : QDir::toNativeSeparators(fromPath);
+    }
+
+    QProcessEnvironment utf8Environment()
+    {
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("PYTHONUTF8"), QStringLiteral("1"));
+        env.insert(QStringLiteral("PYTHONIOENCODING"), QStringLiteral("utf-8"));
+        return env;
+    }
+
+} // namespace
 
 Downloader::Downloader(QObject* parent)
-    : QObject(parent),
-    m_process(new QProcess(this)) {
-    refreshTools();
-
-    connect(m_process, &QProcess::readyReadStandardOutput,
-        this, &Downloader::onReadyReadStdOut);
-    connect(m_process, &QProcess::readyReadStandardError,
-        this, &Downloader::onReadyReadStdErr);
-    connect(m_process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-        this, &Downloader::onProcessFinished);
-    connect(m_process, &QProcess::errorOccurred,
-        this, &Downloader::onProcessError);
+    : QObject(parent)
+{
 }
 
-Downloader::~Downloader() {
-    if (m_process && m_process->state() != QProcess::NotRunning) {
-        m_process->kill();
-        m_process->waitForFinished(1000);
+Downloader::~Downloader()
+{
+    cancel();
+}
+
+QString Downloader::appDataBinDir()
+{
+    const QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    return base + QStringLiteral("/bin");
+}
+
+QString Downloader::findYtDlp()
+{
+#ifdef Q_OS_WIN
+    return findExecutable(QStringLiteral("yt-dlp.exe"));
+#else
+    return findExecutable(QStringLiteral("yt-dlp"));
+#endif
+}
+
+QString Downloader::findFfmpeg()
+{
+#ifdef Q_OS_WIN
+    return findExecutable(QStringLiteral("ffmpeg.exe"));
+#else
+    return findExecutable(QStringLiteral("ffmpeg"));
+#endif
+}
+
+bool Downloader::toolsReady()
+{
+    return !findYtDlp().isEmpty() && !findFfmpeg().isEmpty();
+}
+
+void Downloader::cleanupTempFiles()
+{
+    QDir tempDir(QDir::tempPath());
+    const QStringList leftovers = tempDir.entryList(
+        QStringList{ QStringLiteral("md_cut_source.*") },
+        QDir::Files | QDir::Hidden);
+
+    for (const QString& file : leftovers) {
+        tempDir.remove(file);
     }
 }
 
-void Downloader::refreshTools() {
-    m_ytDlpPath = findExecutable("yt-dlp");
-    m_ffmpegPath = findExecutable("ffmpeg");
+bool Downloader::isBusy() const
+{
+    return m_stage != Stage::Idle;
 }
 
-bool Downloader::isBusy() const {
-    return m_mode != Mode::Idle && m_process->state() != QProcess::NotRunning;
+void Downloader::cancel()
+{
+    m_cancelled = true;
+    if (m_process) {
+        m_process->disconnect(this);
+        if (m_process->state() != QProcess::NotRunning) {
+            m_process->kill();
+            m_process->waitForFinished(1500);
+        }
+        m_process->deleteLater();
+        m_process = nullptr;
+    }
+    if (!m_cutSourcePath.isEmpty()) {
+        QFile::remove(m_cutSourcePath);
+        m_cutSourcePath.clear();
+    }
+    m_stage = Stage::Idle;
 }
 
-QString Downloader::findExecutable(const QString& baseName) {
-#ifdef Q_OS_WIN
-    const QString exeName = baseName.endsWith(".exe", Qt::CaseInsensitive)
-        ? baseName
-        : baseName + ".exe";
-#else
-    const QString exeName = baseName;
-#endif
-
-    const QString appDir = QCoreApplication::applicationDirPath();
-    const QString appDataBin = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
-        + "/bin/" + exeName;
-
-    const QStringList candidates = {
-        QDir(appDir).filePath("bin/" + exeName),
-        QDir(appDir).filePath(exeName),
-        appDataBin
+QStringList Downloader::commonYtDlpArgs(const QString& cookiesPath)
+{
+    QStringList args = {
+        QStringLiteral("--encoding"), QStringLiteral("utf-8"),
+        QStringLiteral("--force-ipv4"),
+        QStringLiteral("--concurrent-fragments"), QStringLiteral("4"),
+        QStringLiteral("--retries"), QStringLiteral("5"),
+        QStringLiteral("--fragment-retries"), QStringLiteral("5"),
+        QStringLiteral("--no-warnings")
     };
 
-    for (const QString& candidate : candidates) {
-        const QFileInfo info(candidate);
-        if (info.exists() && info.isFile()) {
-            return QDir::toNativeSeparators(info.absoluteFilePath());
-        }
+    const QString ffmpeg = findFfmpeg();
+    if (!ffmpeg.isEmpty()) {
+        args << QStringLiteral("--ffmpeg-location") << QFileInfo(ffmpeg).absolutePath();
     }
 
-    return QStandardPaths::findExecutable(exeName);
-}
-
-QString Downloader::buildVideoFormatSelector(const QString& quality) {
-    if (quality == "1080" || quality == "720" || quality == "480") {
-        return QString(
-            "bv*[height<=%1][vcodec^=avc1]+ba[acodec^=mp4a]/"
-            "b[height<=%1][ext=mp4]/"
-            "bv*[height<=%1]+ba/b[height<=%1]"
-        ).arg(quality);
+    if (!cookiesPath.trimmed().isEmpty() && QFileInfo::exists(cookiesPath.trimmed())) {
+        args << QStringLiteral("--cookies") << cookiesPath.trimmed();
     }
 
-    return "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b[ext=mp4]/bv*+ba/b";
+    return args;
 }
 
-QString Downloader::sanitizeFilename(const QString& name) {
-    static const QRegularExpression invalidChars(R"([\\/:*?"<>|]+)");
-    QString clean = name;
-    clean.replace(invalidChars, " ");
-    clean = clean.simplified();
-    if (clean.length() > 95) {
-        clean = clean.left(95).trimmed();
+QString Downloader::sanitizeFileName(const QString& name)
+{
+    QString clean = name.trimmed();
+    // Păstrăm toate literele Unicode (inclusiv chirilice/diacritice),
+    // eliminăm doar caracterele invalide pe Windows.
+    static const QRegularExpression badChars(QStringLiteral(R"([<>:"/\\|?*\x00-\x1F])"));
+    clean.replace(badChars, QStringLiteral(" "));
+    static const QRegularExpression multiSpace(QStringLiteral(R"(\s+)"));
+    clean.replace(multiSpace, QStringLiteral(" "));
+    clean = clean.trimmed();
+    while (clean.endsWith(QLatin1Char('.'))) {
+        clean.chop(1);
     }
-    return clean.isEmpty() ? "clip" : clean;
-}
-
-QString Downloader::stripAnsi(const QString& text) {
-    static const QRegularExpression ansiRegex(R"(\x1B\[[0-9;]*[A-Za-z])");
-    QString clean = text;
-    clean.remove(ansiRegex);
+    if (clean.isEmpty()) {
+        clean = QStringLiteral("media");
+    }
+    if (clean.size() > 140) {
+        clean = clean.left(140).trimmed();
+    }
     return clean;
 }
 
-QString Downloader::friendlyError(const QString& rawError) {
-    const QString lower = rawError.toLower();
+QString Downloader::formatTimeTag(const QString& time)
+{
+    QString t = time.trimmed();
+    t.replace(QLatin1Char(':'), QLatin1Char('-'));
+    t.replace(QLatin1Char(' '), QLatin1Char('_'));
+    return t;
+}
 
-    if (lower.contains("unsupported url") || lower.contains("is not a valid url")) {
-        return "Linkul introdus nu este valid sau platforma nu este suportată.";
+QString Downloader::formatDuration(int totalSeconds)
+{
+    if (totalSeconds <= 0) {
+        return QString();
     }
-    if (lower.contains("private video")) {
-        return "Videoclipul este privat. Poți adăuga un fișier cookies.txt în setări.";
+    const int h = totalSeconds / 3600;
+    const int m = (totalSeconds % 3600) / 60;
+    const int s = totalSeconds % 60;
+    if (h > 0) {
+        return QStringLiteral("%1:%2:%3")
+            .arg(h)
+            .arg(m, 2, 10, QLatin1Char('0'))
+            .arg(s, 2, 10, QLatin1Char('0'));
     }
-    if (lower.contains("video unavailable") || lower.contains("not available") || lower.contains("has been removed")) {
-        return "Videoclipul nu mai este disponibil sau a fost șters.";
-    }
-    if (lower.contains("sign in to confirm") || lower.contains("cookies")) {
-        return "Platforma cere autentificare sau verificare anti-bot. Încearcă cu un fișier cookies.txt.";
-    }
-    if ((lower.contains("ffmpeg") || lower.contains("ffprobe")) &&
-        (lower.contains("not found") || lower.contains("not installed"))) {
-        return "FFmpeg lipsește. Repornește aplicația pentru instalare automată.";
-    }
-    if (lower.contains("unable to download") || lower.contains("getaddrinfo failed") ||
-        lower.contains("timed out") || lower.contains("network")) {
-        return "Eroare de conexiune la internet. Verifică rețeaua și încearcă din nou.";
-    }
-    if (lower.contains("no space left") || lower.contains("disk full")) {
-        return "Nu există suficient spațiu liber pe disc.";
-    }
+    return QStringLiteral("%1:%2")
+        .arg(m)
+        .arg(s, 2, 10, QLatin1Char('0'));
+}
 
-    const QString trimmed = stripAnsi(rawError).trimmed();
+QString Downloader::friendlyError(const QString& raw)
+{
+    const QString lower = raw.toLower();
+    if (lower.contains(QStringLiteral("ffmpeg")) &&
+        (lower.contains(QStringLiteral("not found")) || lower.contains(QStringLiteral("not installed")))) {
+        return QStringLiteral("FFmpeg lipsește. Apasă „Instalează automat” din bara de sus.");
+    }
+    if (lower.contains(QStringLiteral("sign in to confirm")) || lower.contains(QStringLiteral("cookies"))) {
+        return QStringLiteral("Site-ul cere autentificare. Adaugă un fișier cookies.txt opțional.");
+    }
+    if (lower.contains(QStringLiteral("private video"))) {
+        return QStringLiteral("Videoclipul este privat sau restricționat.");
+    }
+    if (lower.contains(QStringLiteral("unsupported url"))) {
+        return QStringLiteral("Link-ul nu este suportat.");
+    }
+    const QString trimmed = raw.trimmed();
     if (trimmed.isEmpty()) {
-        return "A apărut o eroare neașteptată în timpul execuției.";
+        return QStringLiteral("Operația a eșuat.");
     }
-
-    const QStringList lines = trimmed.split('\n', Qt::SkipEmptyParts);
-    return lines.isEmpty() ? trimmed : lines.last().trimmed();
-}
-
-void Downloader::fetchInfo(const QString& url, const QString& cookiesPath) {
-    if (isBusy()) {
-        emit errorOccurred("Există deja o operațiune în curs.");
-        return;
-    }
-
-    refreshTools();
-    if (!hasYtDlp()) {
-        emit errorOccurred("Nu s-a găsit yt-dlp.exe. Repornește aplicația pentru instalare automată.");
-        return;
-    }
-
-    const QString cleanUrl = url.trimmed();
-    if (cleanUrl.isEmpty()) {
-        emit errorOccurred("Te rog introdu un link valid.");
-        return;
-    }
-
-    resetState();
-    m_mode = Mode::FetchInfo;
-    emit statusChanged("Se verifică informațiile videoclipului...");
-
-    QStringList args = {
-        "--force-ipv4",
-        "--dump-json",
-        "--no-playlist",
-        "--no-warnings"
-    };
-
-    if (!cookiesPath.isEmpty() && QFileInfo::exists(cookiesPath)) {
-        args << "--cookies" << cookiesPath;
-    }
-
-    args << cleanUrl;
-    m_process->start(m_ytDlpPath, args);
-}
-
-void Downloader::startDownload(const DownloadOptions& options) {
-    if (isBusy()) {
-        emit errorOccurred("Există deja o descărcare în curs.");
-        return;
-    }
-
-    refreshTools();
-    if (!hasYtDlp()) {
-        emit errorOccurred("Nu s-a găsit yt-dlp.exe. Repornește aplicația pentru instalare automată.");
-        return;
-    }
-    if (!hasFfmpeg()) {
-        emit errorOccurred("Nu s-a găsit ffmpeg.exe. Repornește aplicația pentru instalare automată.");
-        return;
-    }
-
-    const QString cleanUrl = options.url.trimmed();
-    if (cleanUrl.isEmpty()) {
-        emit errorOccurred("Te rog introdu un link valid.");
-        return;
-    }
-
-    QDir dir(options.outputDir);
-    if (!dir.exists() && !dir.mkpath(".")) {
-        emit errorOccurred("Folderul de destinație nu există și nu a putut fi creat.");
-        return;
-    }
-
-    resetState();
-    m_mode = Mode::Download;
-    m_activeOptions = options;
-    m_tempMediaPath.clear();
-    m_sourceTitle.clear();
-    m_finalMediaPath.clear();
-
-    emit processingChanged(false);
-    emit progressChanged(0, "", "");
-    emit statusChanged("Se pregătește descărcarea...");
-
-    const QString ffmpegDir = QFileInfo(m_ffmpegPath).absolutePath();
-    const bool willCutLocally = options.useSection && !options.downloadPlaylist;
-
-    QString outputTemplate;
-    if (willCutLocally) {
-        // Descarcă întâi în %TEMP%, apoi ffmpeg taie 100% local (zero erori TCP -138)
-        outputTemplate = QDir::temp().filePath("md_cut_source.%(ext)s");
-    }
-    else if (options.downloadPlaylist) {
-        outputTemplate = QDir(options.outputDir).filePath("%(playlist_title,title)s/%(title).120s.%(ext)s");
-    }
-    else {
-        outputTemplate = QDir(options.outputDir).filePath("%(title).120s.%(ext)s");
-    }
-
-    QStringList args = {
-        "--force-ipv4",
-        options.downloadPlaylist ? "--yes-playlist" : "--no-playlist",
-        "--newline",
-        "--no-warnings",
-        "--windows-filenames",
-        "--ffmpeg-location", ffmpegDir,
-        "--progress-template",
-        "download:PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
-        "--print", "after_move:FILE|%(filepath)s",
-        "--print", "after_move:TITLE|%(title)s",
-        "-o", outputTemplate
-    };
-
-    if (!options.cookiesPath.isEmpty() && QFileInfo::exists(options.cookiesPath)) {
-        args << "--cookies" << options.cookiesPath;
-    }
-
-    if (options.format.toLower() == "mp3") {
-        QString bitrate = options.audioBitrate;
-        if (bitrate != "128" && bitrate != "192" && bitrate != "320") {
-            bitrate = "192";
-        }
-        args << "-x"
-            << "--audio-format" << "mp3"
-            << "--audio-quality" << (bitrate + "K")
-            << "--embed-metadata";
-
-        if (!willCutLocally) {
-            args << "--embed-thumbnail";
-        }
-        args << "--postprocessor-args" << "ExtractAudio+ffmpeg_o:-c:a libmp3lame -ar 44100";
-    }
-    else {
-        args << "-f" << buildVideoFormatSelector(options.videoQuality)
-            << "--merge-output-format" << "mp4";
-
-        if (!willCutLocally) {
-            args << "--recode-video" << "mp4"
-                << "--postprocessor-args"
-                << "VideoConvertor+ffmpeg_o:-c:v libx264 -pix_fmt yuv420p -preset fast -crf 22 -c:a aac -b:a 192k -movflags +faststart";
-        }
-
-        if (options.embedSubtitles) {
-            args << "--write-subs"
-                << "--write-auto-subs"
-                << "--sub-langs" << "ro,en"
-                << "--embed-subs";
+    const QStringList lines = trimmed.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    for (auto it = lines.rbegin(); it != lines.rend(); ++it) {
+        if (it->contains(QStringLiteral("ERROR"), Qt::CaseInsensitive)) {
+            return it->trimmed();
         }
     }
-
-    args << cleanUrl;
-    m_process->start(m_ytDlpPath, args);
+    return lines.last().trimmed();
 }
 
-void Downloader::startLocalCut() {
-    QString safeStart = m_activeOptions.sectionStart.trimmed();
-    QString safeEnd = m_activeOptions.sectionEnd.trimmed();
-    safeStart.replace(':', '-');
-    safeEnd.replace(':', '-');
-
-    const QString ext = (m_activeOptions.format.toLower() == "mp3") ? "mp3" : "mp4";
-    const QString baseTitle = sanitizeFilename(m_sourceTitle);
-    const QString outFile = QDir(m_activeOptions.outputDir).filePath(
-        QString("%1 [%2_%3].%4").arg(baseTitle, safeStart, safeEnd, ext)
-    );
-    m_finalMediaPath = QDir::toNativeSeparators(outFile);
-
-    resetState();
-    m_mode = Mode::CutLocal;
-    emit processingChanged(true);
-    emit statusChanged("Se taie secvența local cu FFmpeg...");
-
-    QStringList ffArgs = {
-        "-y",
-        "-ss", m_activeOptions.sectionStart.trimmed(),
-        "-to", m_activeOptions.sectionEnd.trimmed(),
-        "-i", m_tempMediaPath,
-        "-map_metadata", "0"
-    };
-
-    if (ext == "mp3") {
-        QString bitrate = m_activeOptions.audioBitrate;
-        if (bitrate != "128" && bitrate != "192" && bitrate != "320") {
-            bitrate = "192";
-        }
-        ffArgs << "-vn"
-            << "-c:a" << "libmp3lame"
-            << "-b:a" << (bitrate + "k")
-            << "-ar" << "44100"
-            << outFile;
-    }
-    else {
-        ffArgs << "-c:v" << "libx264"
-            << "-pix_fmt" << "yuv420p"
-            << "-preset" << "fast"
-            << "-crf" << "22"
-            << "-c:a" << "aac"
-            << "-b:a" << "192k"
-            << "-movflags" << "+faststart"
-            << outFile;
-    }
-
-    m_process->start(m_ffmpegPath, ffArgs);
-}
-
-void Downloader::updateEngine() {
-    if (isBusy()) {
-        emit errorOccurred("Așteaptă finalizarea operațiunii curente înainte de actualizare.");
-        return;
-    }
-
-    refreshTools();
-    if (!hasYtDlp()) {
-        emit errorOccurred("Nu s-a găsit yt-dlp.exe. Repornește aplicația pentru instalare automată.");
-        return;
-    }
-
-    resetState();
-    m_mode = Mode::Update;
-    emit processingChanged(true);
-    emit statusChanged("Se actualizează motorul yt-dlp...");
-
-    m_process->start(m_ytDlpPath, { "-U" });
-}
-
-void Downloader::installMissingTools() {
+void Downloader::installTools()
+{
     if (isBusy()) {
         return;
     }
-
-    refreshTools();
-    if (hasYtDlp() && hasFfmpeg()) {
-        emit toolsInstallFinished(true, "Toate componentele sunt deja instalate.");
-        return;
-    }
-
-    const QString binDir = QDir::toNativeSeparators(
-        QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/bin"
-    );
-    QDir().mkpath(binDir);
-
-    resetState();
-    m_mode = Mode::InstallTools;
-    emit processingChanged(true);
-    emit statusChanged("Se descarcă automat componentele necesare (yt-dlp / FFmpeg)...");
-
-#ifdef Q_OS_WIN
-    const QString psScript = QString(
-        "$ErrorActionPreference = 'Stop'\n"
-        "$binDir = '%1'\n"
-        "New-Item -ItemType Directory -Force -Path $binDir | Out-Null\n"
-        "%2"
-        "%3"
-    ).arg(
-        QString(binDir).replace("'", "''"),
-        hasYtDlp() ? "" :
-        "Write-Output 'STATUS|Se descarcă yt-dlp.exe...'\n"
-        "& curl.exe -L --fail --retry 3 -sS -o (Join-Path $binDir 'yt-dlp.exe') "
-        "'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe'\n"
-        "if ($LASTEXITCODE -ne 0) { throw \"curl yt-dlp failed (exit $LASTEXITCODE)\" }\n",
-        hasFfmpeg() ? "" :
-        "Write-Output 'STATUS|Se descarcă FFmpeg (poate dura 1 minut)...'\n"
-        "$zip = Join-Path $env:TEMP 'ffmpeg-essentials.zip'\n"
-        "$tmp = Join-Path $env:TEMP 'ffmpeg-extract'\n"
-        "if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }\n"
-        "New-Item -ItemType Directory -Force -Path $tmp | Out-Null\n"
-        "& curl.exe -L --fail --retry 3 -sS -o $zip "
-        "'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip'\n"
-        "if ($LASTEXITCODE -ne 0) { throw \"curl ffmpeg failed (exit $LASTEXITCODE)\" }\n"
-        "Write-Output 'STATUS|Se extrage ffmpeg.exe...'\n"
-        "& tar.exe -xf $zip -C $tmp\n"
-        "if ($LASTEXITCODE -ne 0) { throw \"tar extract failed (exit $LASTEXITCODE)\" }\n"
-        "$exe = Get-ChildItem -Path $tmp -Recurse -Filter 'ffmpeg.exe' | Select-Object -First 1\n"
-        "if (-not $exe) { throw 'Nu s-a găsit ffmpeg.exe în arhivă.' }\n"
-        "Copy-Item $exe.FullName (Join-Path $binDir 'ffmpeg.exe') -Force\n"
-        "Remove-Item $zip -Force -ErrorAction SilentlyContinue\n"
-        "Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue\n"
-    );
-
-    m_process->start("powershell.exe", {
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy", "Bypass",
-        "-Command", psScript
-        });
-#else
-    m_mode = Mode::Idle;
-    emit processingChanged(false);
-    emit toolsInstallFinished(false, "Instalarea automată este configurată momentan doar pentru Windows.");
-#endif
-}
-
-void Downloader::cancel() {
-    if (m_mode == Mode::Idle || m_process->state() == QProcess::NotRunning) {
-        return;
-    }
-
-    m_cancelled = true;
-    emit statusChanged("Se anulează operațiunea...");
-
-    m_process->terminate();
-
-    QTimer::singleShot(1500, this, [this]() {
-        if (m_process && m_process->state() != QProcess::NotRunning && m_cancelled) {
-            m_process->kill();
-        }
-        });
-}
-
-void Downloader::onReadyReadStdOut() {
-    const QString chunk = QString::fromUtf8(m_process->readAllStandardOutput());
-
-    if (m_mode == Mode::FetchInfo) {
-        m_stdoutBuffer += chunk;
-        return;
-    }
-
-    QString normalized = chunk;
-    normalized.replace("\r\n", "\n");
-    normalized.replace('\r', '\n');
-
-    m_stdoutLineBuffer += normalized;
-    const QStringList lines = m_stdoutLineBuffer.split('\n');
-    m_stdoutLineBuffer = lines.last();
-
-    for (int i = 0; i < lines.size() - 1; ++i) {
-        processOutputLine(lines[i]);
-    }
-}
-
-void Downloader::onReadyReadStdErr() {
-    m_stderrBuffer += QString::fromUtf8(m_process->readAllStandardError());
-}
-
-void Downloader::processOutputLine(const QString& rawLine) {
-    const QString line = stripAnsi(rawLine).trimmed();
-    if (line.isEmpty()) {
-        return;
-    }
-
-    if (m_mode == Mode::Download) {
-        if (line.startsWith("FILE|")) {
-            m_tempMediaPath = line.mid(5).trimmed();
-            return;
-        }
-        if (line.startsWith("TITLE|")) {
-            m_sourceTitle = line.mid(6).trimmed();
-            return;
-        }
-        if (line.startsWith("PROG|")) {
-            if (m_isProcessing) {
-                m_isProcessing = false;
-                emit processingChanged(false);
-            }
-            const QStringList parts = line.split('|');
-            if (parts.size() >= 4) {
-                QString percentStr = parts[1];
-                percentStr.remove('%');
-                percentStr = percentStr.trimmed();
-
-                bool ok = false;
-                const double percentVal = percentStr.toDouble(&ok);
-                const int percent = ok ? qBound(0, static_cast<int>(std::round(percentVal)), 100) : 0;
-                emit progressChanged(percent, parts[2].trimmed(), parts[3].trimmed());
-                emit statusChanged(QString("Se descarcă... %1%").arg(percent));
-            }
-            return;
-        }
-
-        if (line.contains("[ExtractAudio]") || line.contains("[Merger]") ||
-            line.contains("[VideoConvertor]") || line.contains("[EmbedThumbnail]") ||
-            line.contains("[EmbedSubtitle]") || line.contains("[Fixup")) {
-            if (!m_isProcessing) {
-                m_isProcessing = true;
-                emit processingChanged(true);
-            }
-            emit statusChanged("Se procesează fișierul (compatibilitate universală / metadate)...");
-            return;
-        }
-    }
-    else if (m_mode == Mode::Update) {
-        m_stdoutBuffer += line + '\n';
-        emit statusChanged(line);
-    }
-    else if (m_mode == Mode::InstallTools) {
-        if (line.startsWith("STATUS|")) {
-            emit statusChanged(line.mid(7).trimmed());
-        }
-    }
-}
-
-void Downloader::handleFetchInfoFinished(int exitCode) {
-    if (exitCode != 0) {
-        emit errorOccurred(friendlyError(m_stderrBuffer));
-        return;
-    }
-
-    QJsonParseError err;
-    const QJsonDocument doc = QJsonDocument::fromJson(m_stdoutBuffer.toUtf8(), &err);
-    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
-        emit errorOccurred("Nu s-au putut citi metadatele videoclipului.");
-        return;
-    }
-
-    const QJsonObject obj = doc.object();
-    MediaInfo info;
-    info.title = obj.value("title").toString();
-    info.uploader = obj.value("uploader").toString();
-    info.platform = obj.value("extractor_key").toString();
-    info.thumbnailUrl = obj.value("thumbnail").toString();
-    info.durationSec = static_cast<int>(std::round(obj.value("duration").toDouble(0.0)));
-
-    emit statusChanged("Informații încărcate.");
-    emit infoReady(info);
-}
-
-void Downloader::onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus) {
-    if (!m_stdoutLineBuffer.trimmed().isEmpty()) {
-        processOutputLine(m_stdoutLineBuffer);
-        m_stdoutLineBuffer.clear();
-    }
-
-    const Mode finishedMode = m_mode;
-    const bool wasCancelled = m_cancelled;
-    m_mode = Mode::Idle;
     m_cancelled = false;
-    m_isProcessing = false;
-    emit processingChanged(false);
+    QDir().mkpath(appDataBinDir());
+    m_installStep = 0;
+    startNextInstallStep();
+}
 
-    if (wasCancelled) {
-        if (!m_tempMediaPath.isEmpty() && m_activeOptions.useSection) {
-            QFile::remove(m_tempMediaPath);
+void Downloader::startNextInstallStep()
+{
+    const QString binDir = appDataBinDir();
+
+    if (m_installStep == 0) {
+        m_installStep = 1;
+        if (findYtDlp().isEmpty()) {
+            emit toolsInstallProgress(QStringLiteral("Se descarcă yt-dlp.exe..."));
+            const QString outPath = binDir + QStringLiteral("/yt-dlp.exe");
+            runProcess(QStringLiteral("curl.exe"), {
+                QStringLiteral("-L"), QStringLiteral("--fail"),
+                QStringLiteral("--retry"), QStringLiteral("3"),
+                QStringLiteral("-o"), QDir::toNativeSeparators(outPath),
+                QStringLiteral("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe")
+                }, Stage::InstallingTools);
+            return;
         }
-        emit progressChanged(0, "", "");
-        emit statusChanged("Operațiunea a fost anulată.");
-        if (finishedMode == Mode::Download || finishedMode == Mode::CutLocal) {
-            emit downloadFinished(false, "Descărcarea a fost anulată.");
+    }
+
+    if (m_installStep == 1) {
+        m_installStep = 2;
+        if (findFfmpeg().isEmpty()) {
+            emit toolsInstallProgress(QStringLiteral("Se descarcă arhiva FFmpeg..."));
+            const QString zipPath = QDir::tempPath() + QStringLiteral("/md_ffmpeg.zip");
+            runProcess(QStringLiteral("curl.exe"), {
+                QStringLiteral("-L"), QStringLiteral("--fail"),
+                QStringLiteral("--retry"), QStringLiteral("3"),
+                QStringLiteral("-o"), QDir::toNativeSeparators(zipPath),
+                QStringLiteral("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip")
+                }, Stage::InstallingTools);
+            return;
         }
-        else if (finishedMode == Mode::InstallTools) {
-            emit toolsInstallFinished(false, "Instalarea componentelor a fost anulată.");
+    }
+
+    if (m_installStep == 2) {
+        m_installStep = 3;
+        const QString zipPath = QDir::tempPath() + QStringLiteral("/md_ffmpeg.zip");
+        if (QFileInfo::exists(zipPath) && findFfmpeg().isEmpty()) {
+            emit toolsInstallProgress(QStringLiteral("Se extrage ffmpeg.exe..."));
+            const QString extractDir = QDir::tempPath() + QStringLiteral("/md_ffmpeg_extract");
+            QDir(extractDir).removeRecursively();
+            QDir().mkpath(extractDir);
+            runProcess(QStringLiteral("tar.exe"), {
+                QStringLiteral("-xf"), QDir::toNativeSeparators(zipPath),
+                QStringLiteral("-C"), QDir::toNativeSeparators(extractDir)
+                }, Stage::InstallingTools);
+            return;
         }
+    }
+
+    // Mutăm ffmpeg.exe și ffprobe.exe dacă tocmai s-a extras arhiva
+    const QString extractDir = QDir::tempPath() + QStringLiteral("/md_ffmpeg_extract");
+    if (QDir(extractDir).exists()) {
+        QDir dir(extractDir);
+        const QStringList entries = dir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+        for (const QString& sub : entries) {
+            const QString candidate = extractDir + QLatin1Char('/') + sub + QStringLiteral("/bin/ffmpeg.exe");
+            if (QFileInfo::exists(candidate)) {
+                const QString dst = binDir + QStringLiteral("/ffmpeg.exe");
+                QFile::remove(dst);
+                QFile::copy(candidate, dst);
+                break;
+            }
+        }
+        QDir(extractDir).removeRecursively();
+        QFile::remove(QDir::tempPath() + QStringLiteral("/md_ffmpeg.zip"));
+    }
+
+    m_stage = Stage::Idle;
+    if (toolsReady()) {
+        emit toolsInstallFinished(true, QString());
+    }
+    else {
+        emit toolsInstallFinished(false, QStringLiteral("Nu s-au putut instala automat yt-dlp și FFmpeg."));
+    }
+}
+
+void Downloader::fetchInfo(const QString& url, const QString& cookiesPath)
+{
+    if (isBusy()) {
+        return;
+    }
+    const QString ytDlp = findYtDlp();
+    if (ytDlp.isEmpty()) {
+        emit infoError(QStringLiteral("yt-dlp lipsește. Apasă „Instalează automat”."));
         return;
     }
 
-    if (finishedMode == Mode::FetchInfo) {
-        handleFetchInfoFinished(exitCode);
+    m_cancelled = false;
+    QStringList args = commonYtDlpArgs(cookiesPath);
+    args << QStringLiteral("--dump-single-json")
+        << QStringLiteral("--no-playlist")
+        << url.trimmed();
+
+    runProcess(ytDlp, args, Stage::FetchingInfo);
+}
+
+void Downloader::startDownload(const DownloadOptions& opts)
+{
+    if (isBusy()) {
+        return;
+    }
+    const QString ytDlp = findYtDlp();
+    if (ytDlp.isEmpty()) {
+        emit downloadFinished(false, QStringLiteral("yt-dlp lipsește. Apasă „Instalează automat”."), opts.outputDir);
         return;
     }
 
-    if (finishedMode == Mode::Download) {
-        const bool ok = (exitStatus == QProcess::NormalExit && exitCode == 0);
-        if (ok && m_activeOptions.useSection && !m_activeOptions.downloadPlaylist) {
-            if (!m_tempMediaPath.isEmpty() && QFileInfo::exists(m_tempMediaPath)) {
-                startLocalCut();
+    m_cancelled = false;
+    m_opts = opts;
+    m_lastOutputPath.clear();
+    m_cutSourcePath.clear();
+    m_detectedTitle = opts.knownTitle;
+
+    QDir().mkpath(opts.outputDir);
+
+    // Tăiere locală în 2 pași: evită timeout TCP (-138 / 4294967158) și păstrează coperta MP3.
+    if (opts.useCut && !opts.isPlaylist) {
+        cleanupTempFiles();
+        QStringList args = commonYtDlpArgs(opts.cookiesPath);
+        args << QStringLiteral("--no-playlist")
+            << QStringLiteral("--newline")
+            << QStringLiteral("--print") << QStringLiteral("before_dl:MD_TITLE:%(title)s")
+            << QStringLiteral("--print") << QStringLiteral("after_move:MD_FILE:%(filepath)s");
+
+        if (opts.format == QLatin1String("mp3")) {
+            args << QStringLiteral("-x")
+                << QStringLiteral("--audio-format") << QStringLiteral("mp3")
+                << QStringLiteral("--audio-quality") << (opts.audioBitrate + QStringLiteral("K"))
+                << QStringLiteral("--embed-metadata")
+                << QStringLiteral("--embed-thumbnail")
+                << QStringLiteral("--postprocessor-args")
+                << QStringLiteral("ExtractAudio+ffmpeg_o:-ar 44100 -id3v2_version 3");
+        }
+        else {
+            QString fmtSelector = QStringLiteral("bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b");
+            if (opts.videoQuality != QLatin1String("best")) {
+                fmtSelector = QStringLiteral("bv*[height<=%1][ext=mp4]+ba[ext=m4a]/bv*[height<=%1]+ba/b[height<=%1]/b")
+                    .arg(opts.videoQuality);
+            }
+            args << QStringLiteral("-f") << fmtSelector
+                << QStringLiteral("--merge-output-format") << QStringLiteral("mp4");
+        }
+
+        const QString tempOut = QDir::tempPath() + QStringLiteral("/md_cut_source.%(ext)s");
+        args << QStringLiteral("-o") << QDir::toNativeSeparators(tempOut)
+            << opts.url.trimmed();
+
+        emit progressChanged(0, QStringLiteral("Se descarcă sursa pentru tăiere..."), false);
+        runProcess(ytDlp, args, Stage::DownloadingForCut);
+        return;
+    }
+
+    QStringList args = commonYtDlpArgs(opts.cookiesPath);
+    args << QStringLiteral("--newline")
+        << QStringLiteral("--print") << QStringLiteral("after_move:MD_FILE:%(filepath)s");
+
+    if (opts.isPlaylist) {
+        args << QStringLiteral("--yes-playlist");
+    }
+    else {
+        args << QStringLiteral("--no-playlist");
+    }
+
+    if (opts.downloadSubtitles) {
+        args << QStringLiteral("--write-subs")
+            << QStringLiteral("--write-auto-subs")
+            << QStringLiteral("--sub-langs") << QStringLiteral("ro,en")
+            << QStringLiteral("--sub-format") << QStringLiteral("srt/best");
+    }
+
+    if (opts.format == QLatin1String("mp3")) {
+        args << QStringLiteral("-x")
+            << QStringLiteral("--audio-format") << QStringLiteral("mp3")
+            << QStringLiteral("--audio-quality") << (opts.audioBitrate + QStringLiteral("K"))
+            << QStringLiteral("--embed-metadata")
+            << QStringLiteral("--embed-thumbnail")
+            << QStringLiteral("--postprocessor-args")
+            << QStringLiteral("ExtractAudio+ffmpeg_o:-ar 44100 -id3v2_version 3");
+    }
+    else {
+        QString fmtSelector = QStringLiteral("bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b");
+        if (opts.videoQuality != QLatin1String("best")) {
+            fmtSelector = QStringLiteral("bv*[height<=%1][ext=mp4]+ba[ext=m4a]/bv*[height<=%1]+ba/b[height<=%1]/b")
+                .arg(opts.videoQuality);
+        }
+        args << QStringLiteral("-f") << fmtSelector
+            << QStringLiteral("--merge-output-format") << QStringLiteral("mp4");
+    }
+
+    const QString outTemplate = opts.outputDir + QStringLiteral("/%(title)s.%(ext)s");
+    args << QStringLiteral("-o") << QDir::toNativeSeparators(outTemplate)
+        << opts.url.trimmed();
+
+    emit progressChanged(0, QStringLiteral("Se pornește descărcarea..."), false);
+    runProcess(ytDlp, args, Stage::Downloading);
+}
+
+void Downloader::runProcess(const QString& program, const QStringList& args, Stage stage)
+{
+    if (m_process) {
+        m_process->disconnect(this);
+        m_process->deleteLater();
+        m_process = nullptr;
+    }
+
+    m_stage = stage;
+    m_stdoutBuf.clear();
+    m_stderrBuf.clear();
+
+    m_process = new QProcess(this);
+    m_process->setProcessEnvironment(utf8Environment());
+
+    connect(m_process, &QProcess::readyReadStandardOutput, this, [this]() {
+        const QString chunk = QString::fromUtf8(m_process->readAllStandardOutput());
+        m_stdoutBuf += chunk;
+
+        const QStringList lines = chunk.split(QRegularExpression(QStringLiteral("[\r\n]+")), Qt::SkipEmptyParts);
+        static const QRegularExpression pctRe(QStringLiteral(R"(\[download\]\s+(\d+(?:\.\d+)?)%)"));
+
+        for (const QString& line : lines) {
+            if (line.startsWith(QStringLiteral("MD_FILE:"))) {
+                const QString path = line.mid(8).trimmed();
+                if (!path.isEmpty()) {
+                    m_lastOutputPath = path;
+                }
+                continue;
+            }
+            if (line.startsWith(QStringLiteral("MD_TITLE:"))) {
+                const QString title = line.mid(9).trimmed();
+                if (!title.isEmpty()) {
+                    m_detectedTitle = title;
+                }
+                continue;
+            }
+            if (m_stage == Stage::Downloading || m_stage == Stage::DownloadingForCut) {
+                const auto m = pctRe.match(line);
+                if (m.hasMatch()) {
+                    const int pct = static_cast<int>(m.captured(1).toDouble());
+                    emit progressChanged(pct, QStringLiteral("Descărcare... %1%").arg(pct), false);
+                }
+                else if (line.contains(QStringLiteral("[ExtractAudio]")) ||
+                    line.contains(QStringLiteral("[Merger]")) ||
+                    line.contains(QStringLiteral("[EmbedThumbnail]"))) {
+                    emit progressChanged(100, QStringLiteral("Se procesează fișierul..."), true);
+                }
+            }
+        }
+        });
+
+    connect(m_process, &QProcess::readyReadStandardError, this, [this]() {
+        m_stderrBuf += QString::fromUtf8(m_process->readAllStandardError());
+        });
+
+    connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
+        if (m_cancelled) {
+            return;
+        }
+        const Stage prev = m_stage;
+        m_stage = Stage::Idle;
+        const QString msg = m_process ? m_process->errorString() : QStringLiteral("Eroare la pornirea procesului.");
+        if (prev == Stage::InstallingTools) {
+            emit toolsInstallFinished(false, msg);
+        }
+        else if (prev == Stage::FetchingInfo) {
+            emit infoError(msg);
+        }
+        else {
+            emit downloadFinished(false, msg, m_opts.outputDir);
+        }
+        });
+
+    connect(m_process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+        this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
+            if (m_cancelled) {
                 return;
             }
-            emit statusChanged("Eroare la localizarea fișierului temporar.");
-            emit downloadFinished(false, "Fișierul temporar pentru tăiere nu a fost găsit.");
-            return;
-        }
 
-        if (ok) {
-            emit progressChanged(100, "", "");
-            emit statusChanged("Descărcare finalizată cu succes!");
-            emit downloadFinished(true, "Fișierul a fost salvat și este gata de deschis pe orice dispozitiv.");
-        }
-        else {
-            emit statusChanged("Eroare la descărcare.");
-            emit downloadFinished(false, friendlyError(m_stderrBuffer));
-        }
-        return;
-    }
+            const bool ok = (exitStatus == QProcess::NormalExit && exitCode == 0);
+            const Stage finishedStage = m_stage;
 
-    if (finishedMode == Mode::CutLocal) {
-        const bool ok = (exitStatus == QProcess::NormalExit && exitCode == 0);
-        if (!m_tempMediaPath.isEmpty()) {
-            QFile::remove(m_tempMediaPath);
-        }
-        if (ok) {
-            emit progressChanged(100, "", "");
-            emit statusChanged("Secvență salvată cu succes!");
-            emit downloadFinished(true, "Secvența a fost tăiată și salvată:\n" + m_finalMediaPath);
-        }
-        else {
-            emit statusChanged("Eroare la tăierea secvenței.");
-            emit downloadFinished(false, friendlyError(m_stderrBuffer));
-        }
-        return;
-    }
+            if (finishedStage == Stage::InstallingTools) {
+                if (!ok) {
+                    m_stage = Stage::Idle;
+                    emit toolsInstallFinished(false, friendlyError(m_stderrBuf));
+                    return;
+                }
+                startNextInstallStep();
+                return;
+            }
 
-    if (finishedMode == Mode::Update) {
-        const bool ok = (exitStatus == QProcess::NormalExit && exitCode == 0);
-        const QString summary = stripAnsi(m_stdoutBuffer + '\n' + m_stderrBuffer).trimmed();
-        if (ok) {
-            emit statusChanged("Motorul yt-dlp este la zi.");
-            emit updateFinished(true, summary.isEmpty() ? "Actualizarea s-a încheiat." : summary);
-        }
-        else {
-            emit statusChanged("Eroare la actualizare.");
-            emit updateFinished(false, friendlyError(m_stderrBuffer));
-        }
-        return;
-    }
+            if (finishedStage == Stage::FetchingInfo) {
+                m_stage = Stage::Idle;
+                if (!ok) {
+                    emit infoError(friendlyError(m_stderrBuf));
+                    return;
+                }
+                const QJsonDocument doc = QJsonDocument::fromJson(m_stdoutBuf.toUtf8());
+                if (!doc.isObject()) {
+                    emit infoError(QStringLiteral("Nu am putut citi informațiile despre video."));
+                    return;
+                }
+                const QJsonObject obj = doc.object();
+                VideoInfo info;
+                info.url = m_opts.url;
+                info.title = obj.value(QStringLiteral("title")).toString();
+                info.uploader = obj.value(QStringLiteral("uploader")).toString();
+                info.durationSeconds = obj.value(QStringLiteral("duration")).toInt();
+                info.durationText = formatDuration(info.durationSeconds);
+                info.thumbnailUrl = obj.value(QStringLiteral("thumbnail")).toString();
+                emit infoReady(info);
+                return;
+            }
 
-    if (finishedMode == Mode::InstallTools) {
-        refreshTools();
-        const bool ok = (exitStatus == QProcess::NormalExit && exitCode == 0 && hasYtDlp() && hasFfmpeg());
-        if (ok) {
-            emit statusChanged("Componentele au fost instalate automat. Ești gata!");
-            emit toolsInstallFinished(true, "yt-dlp și FFmpeg au fost instalate automat.");
-        }
-        else {
-            const QString raw = stripAnsi(m_stderrBuffer).trimmed();
-            emit statusChanged("Nu s-au putut descărca componentele.");
-            emit toolsInstallFinished(false, raw.isEmpty() ? "Eroare necunoscută la descărcare." : raw);
-        }
-    }
+            if (finishedStage == Stage::Downloading) {
+                if (!ok) {
+                    m_stage = Stage::Idle;
+                    emit downloadFinished(false, friendlyError(m_stderrBuf), m_opts.outputDir);
+                    return;
+                }
+                proceedAfterDownload();
+                return;
+            }
+
+            if (finishedStage == Stage::DownloadingForCut) {
+                if (!ok) {
+                    m_stage = Stage::Idle;
+                    cleanupTempFiles();
+                    emit downloadFinished(false, friendlyError(m_stderrBuf), m_opts.outputDir);
+                    return;
+                }
+                m_cutSourcePath = m_lastOutputPath;
+                if (m_cutSourcePath.isEmpty() || !QFileInfo::exists(m_cutSourcePath)) {
+                    QDir tempDir(QDir::tempPath());
+                    const QStringList found = tempDir.entryList(QStringList{ QStringLiteral("md_cut_source.*") }, QDir::Files);
+                    if (!found.isEmpty()) {
+                        m_cutSourcePath = tempDir.absoluteFilePath(found.first());
+                    }
+                }
+                startLocalCut(m_cutSourcePath);
+                return;
+            }
+
+            if (finishedStage == Stage::ProbingCodec) {
+                // ffmpeg -i returnează des exit code 1 când nu are fișier de ieșire — citim stderr.
+                const QString info = m_stderrBuf.toLower();
+                const bool hasH264 = info.contains(QStringLiteral("video: h264"));
+                const bool hasYuv420p = info.contains(QStringLiteral("yuv420p"));
+                const bool hasAac = info.contains(QStringLiteral("audio: aac")) || !info.contains(QStringLiteral("audio:"));
+
+                if (hasH264 && hasYuv420p && hasAac) {
+                    m_stage = Stage::Idle;
+                    emit progressChanged(100, QStringLiteral("Gata!"), false);
+                    emit downloadFinished(true, QStringLiteral("Descărcare finalizată (MP4 universal, fără recodare)."), m_opts.outputDir);
+                }
+                else {
+                    startUniversalTranscode(m_lastOutputPath);
+                }
+                return;
+            }
+
+            if (finishedStage == Stage::Transcoding) {
+                m_stage = Stage::Idle;
+                if (!ok) {
+                    emit downloadFinished(false, friendlyError(m_stderrBuf), m_opts.outputDir);
+                    return;
+                }
+                const QString tmpFixed = m_lastOutputPath + QStringLiteral(".universal.mp4");
+                if (QFileInfo::exists(tmpFixed)) {
+                    QFile::remove(m_lastOutputPath);
+                    QFile::rename(tmpFixed, m_lastOutputPath);
+                }
+                emit progressChanged(100, QStringLiteral("Gata!"), false);
+                emit downloadFinished(true, QStringLiteral("Descărcare finalizată și convertită în MP4 universal."), m_opts.outputDir);
+                return;
+            }
+
+            if (finishedStage == Stage::CuttingLocal) {
+                cleanupTempFiles();
+                m_cutSourcePath.clear();
+                m_stage = Stage::Idle;
+                if (!ok) {
+                    emit downloadFinished(false, friendlyError(m_stderrBuf), m_opts.outputDir);
+                    return;
+                }
+                emit progressChanged(100, QStringLiteral("Gata!"), false);
+                emit downloadFinished(true, QStringLiteral("Secvență tăiată și salvată cu succes."), m_opts.outputDir);
+                return;
+            }
+        });
+
+    m_process->start(program, args);
 }
 
-void Downloader::onProcessError(QProcess::ProcessError /*error*/) {
-    if (m_cancelled) {
+void Downloader::proceedAfterDownload()
+{
+    if (m_opts.format == QLatin1String("mp4") && !m_opts.isPlaylist &&
+        !m_lastOutputPath.isEmpty() && QFileInfo::exists(m_lastOutputPath) && !findFfmpeg().isEmpty()) {
+        startCodecProbe(m_lastOutputPath);
         return;
     }
 
-    const Mode failedMode = m_mode;
-    m_mode = Mode::Idle;
-    m_isProcessing = false;
-    emit processingChanged(false);
+    m_stage = Stage::Idle;
+    emit progressChanged(100, QStringLiteral("Gata!"), false);
+    emit downloadFinished(true, QStringLiteral("Descărcare finalizată cu succes."), m_opts.outputDir);
+}
 
-    const QString msg = "Nu s-a putut porni procesul extern: " + m_process->errorString();
-    emit statusChanged("Eroare la pornire.");
+void Downloader::startCodecProbe(const QString& filePath)
+{
+    emit progressChanged(100, QStringLiteral("Se verifică compatibilitatea MP4..."), true);
+    runProcess(findFfmpeg(), {
+        QStringLiteral("-hide_banner"),
+        QStringLiteral("-i"),
+        QDir::toNativeSeparators(filePath)
+        }, Stage::ProbingCodec);
+}
 
-    if (failedMode == Mode::Download || failedMode == Mode::CutLocal) {
-        emit downloadFinished(false, msg);
+QString Downloader::detectBestH264Encoder(const QString& ffmpegPath)
+{
+    if (!m_cachedEncoder.isEmpty()) {
+        return m_cachedEncoder;
     }
-    else if (failedMode == Mode::Update) {
-        emit updateFinished(false, msg);
+
+    const QStringList candidates = {
+        QStringLiteral("h264_nvenc"),
+        QStringLiteral("h264_qsv"),
+        QStringLiteral("h264_amf")
+    };
+
+    for (const QString& enc : candidates) {
+        QProcess test;
+        test.setProcessEnvironment(utf8Environment());
+        test.start(ffmpegPath, {
+            QStringLiteral("-hide_banner"), QStringLiteral("-loglevel"), QStringLiteral("error"),
+            QStringLiteral("-f"), QStringLiteral("lavfi"),
+            QStringLiteral("-i"), QStringLiteral("nullsrc=s=256x256:d=0.1"),
+            QStringLiteral("-c:v"), enc,
+            QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
+            QStringLiteral("-f"), QStringLiteral("null"), QStringLiteral("-")
+            });
+        if (test.waitForFinished(3000) && test.exitStatus() == QProcess::NormalExit && test.exitCode() == 0) {
+            m_cachedEncoder = enc;
+            return m_cachedEncoder;
+        }
     }
-    else if (failedMode == Mode::InstallTools) {
-        emit toolsInstallFinished(false, msg);
+
+    m_cachedEncoder = QStringLiteral("libx264");
+    return m_cachedEncoder;
+}
+
+void Downloader::startUniversalTranscode(const QString& filePath)
+{
+    const QString ffmpeg = findFfmpeg();
+    const QString encoder = detectBestH264Encoder(ffmpeg);
+    const QString tmpOut = filePath + QStringLiteral(".universal.mp4");
+
+    emit progressChanged(100, QStringLiteral("Se convertește în MP4 universal (%1)...").arg(encoder), true);
+
+    QStringList args = {
+        QStringLiteral("-y"),
+        QStringLiteral("-hide_banner"),
+        QStringLiteral("-i"), QDir::toNativeSeparators(filePath),
+        QStringLiteral("-c:v"), encoder
+    };
+    if (encoder == QLatin1String("libx264")) {
+        args << QStringLiteral("-preset") << QStringLiteral("veryfast")
+            << QStringLiteral("-crf") << QStringLiteral("22");
+    }
+    args << QStringLiteral("-pix_fmt") << QStringLiteral("yuv420p")
+        << QStringLiteral("-c:a") << QStringLiteral("aac")
+        << QStringLiteral("-b:a") << QStringLiteral("192k")
+        << QStringLiteral("-movflags") << QStringLiteral("+faststart")
+        << QDir::toNativeSeparators(tmpOut);
+
+    runProcess(ffmpeg, args, Stage::Transcoding);
+}
+
+void Downloader::startLocalCut(const QString& sourcePath)
+{
+    const QString ffmpeg = findFfmpeg();
+    if (ffmpeg.isEmpty() || sourcePath.isEmpty() || !QFileInfo::exists(sourcePath)) {
+        cleanupTempFiles();
+        m_stage = Stage::Idle;
+        emit downloadFinished(false, QStringLiteral("Fișierul sursă pentru tăiere nu a fost găsit."), m_opts.outputDir);
+        return;
+    }
+
+    const QString baseTitle = sanitizeFileName(m_detectedTitle.isEmpty() ? m_opts.knownTitle : m_detectedTitle);
+    const QString ext = (m_opts.format == QLatin1String("mp3")) ? QStringLiteral("mp3") : QStringLiteral("mp4");
+    const QString tag = QStringLiteral("[%1_%2]").arg(formatTimeTag(m_opts.startTime), formatTimeTag(m_opts.endTime));
+    const QString outputPath = m_opts.outputDir + QLatin1Char('/') + baseTitle + QLatin1Char(' ') + tag + QLatin1Char('.') + ext;
+
+    emit progressChanged(100, QStringLiteral("Se taie secvența local..."), true);
+
+    QStringList args = {
+        QStringLiteral("-y"),
+        QStringLiteral("-hide_banner")
+    };
+    if (!m_opts.startTime.trimmed().isEmpty()) {
+        args << QStringLiteral("-ss") << m_opts.startTime.trimmed();
+    }
+    if (!m_opts.endTime.trimmed().isEmpty()) {
+        args << QStringLiteral("-to") << m_opts.endTime.trimmed();
+    }
+    args << QStringLiteral("-i") << QDir::toNativeSeparators(sourcePath);
+
+    if (m_opts.format == QLatin1String("mp3")) {
+        // Păstrăm coperta încorporată la tăierea MP3
+        args << QStringLiteral("-map") << QStringLiteral("0:a:0")
+            << QStringLiteral("-map") << QStringLiteral("0:v?")
+            << QStringLiteral("-c:a") << QStringLiteral("libmp3lame")
+            << QStringLiteral("-b:a") << (m_opts.audioBitrate + QStringLiteral("k"))
+            << QStringLiteral("-ar") << QStringLiteral("44100")
+            << QStringLiteral("-c:v") << QStringLiteral("copy")
+            << QStringLiteral("-id3v2_version") << QStringLiteral("3");
     }
     else {
-        emit errorOccurred(msg);
+        const QString encoder = detectBestH264Encoder(ffmpeg);
+        args << QStringLiteral("-c:v") << encoder;
+        if (encoder == QLatin1String("libx264")) {
+            args << QStringLiteral("-preset") << QStringLiteral("veryfast")
+                << QStringLiteral("-crf") << QStringLiteral("22");
+        }
+        args << QStringLiteral("-pix_fmt") << QStringLiteral("yuv420p")
+            << QStringLiteral("-c:a") << QStringLiteral("aac")
+            << QStringLiteral("-b:a") << QStringLiteral("192k")
+            << QStringLiteral("-movflags") << QStringLiteral("+faststart");
     }
-}
 
-void Downloader::resetState() {
-    m_cancelled = false;
-    m_isProcessing = false;
-    m_stdoutBuffer.clear();
-    m_stdoutLineBuffer.clear();
-    m_stderrBuffer.clear();
+    args << QDir::toNativeSeparators(outputPath);
+    runProcess(ffmpeg, args, Stage::CuttingLocal);
 }

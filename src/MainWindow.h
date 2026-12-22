@@ -1,20 +1,24 @@
 #pragma once
 
+#include "Config.h"
 #include "Downloader.h"
 
+#include <QHash>
 #include <QMainWindow>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QPointer>
 #include <QVector>
 
-class QButtonGroup;
 class QCheckBox;
 class QComboBox;
 class QFrame;
 class QLabel;
 class QLineEdit;
 class QListWidget;
-class QNetworkAccessManager;
 class QProgressBar;
 class QPushButton;
+class QTimeEdit;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -23,102 +27,79 @@ public:
     explicit MainWindow(QWidget* parent = nullptr);
 
 private slots:
-    void onPasteClicked();
-    void onClearClicked();
-    void onCheckClicked();
-    void onFormatChanged();
-    void onQualityChanged();
-    void onToggleThemeClicked();
-    void onResetDownloadsClicked();
-    void onBrowseFolderClicked();
-    void onCookiesClicked();
-    void onClearCookiesClicked();
-    void onAddToQueueClicked();
-    void onClearQueueClicked();
-    void onDownloadClicked();
-    void onCancelClicked();
-    void onOpenFolderClicked();
-    void onUpdateEngineClicked();
-
-    void onInfoReady(const MediaInfo& info);
-    void onProgressChanged(int percent, const QString& speed, const QString& eta);
-    void onProcessingChanged(bool active);
-    void onStatusChanged(const QString& message);
-    void onDownloadFinished(bool success, const QString& message);
-    void onUpdateFinished(bool success, const QString& message);
-    void onToolsInstallFinished(bool success, const QString& message);
-    void onErrorOccurred(const QString& message);
+    void onThemeToggled();
+    void onFormatChanged(const QString& format);
+    void onBrowseOutput();
+    void onResetDownloads();
+    void onBrowseCookies();
+    void onFetchInfo();
+    void onAddToQueue();
+    void onDownloadNow();
+    void onCancel();
+    void onInstallTools();
+    void onRemoveQueueItem();
+    void onClearQueue();
 
 private:
-    void setupUi();
-    void applyStyleSheet();
-    void applyConnections();
-    void loadSettings();
-    void refreshToolsBanner();
-    void populateQualityCombo();
-    void setControlsBusy(bool busy);
-    void updateCookiesButton();
-    void updateQueueVisibility();
-    void startNextFromQueue();
-    bool buildOptionsFromUi(DownloadOptions& outOpts, bool showValidationWarning);
+    void buildUi();
+    void applyTheme(bool dark);
+    void updateToolsBanner();
     void loadThumbnail(const QString& url);
-    void checkForAppUpdates();
-    static QString formatDuration(int seconds);
-    static int parseTimestampToSeconds(const QString& text);
+    void checkForUpdates();
+    DownloadOptions buildOptionsFromUi(const QString& urlOverride = QString()) const;
+    void processNextInQueue();
+    void saveCurrentConfig();
+    void setBusyUi(bool busy);
 
+    AppConfig m_config;
     Downloader* m_downloader = nullptr;
-    QNetworkAccessManager* m_network = nullptr;
+    QNetworkAccessManager* m_net = nullptr;
+    QPointer<QNetworkReply> m_thumbReply;
+    QHash<QString, VideoInfo> m_infoCache;
+    QVector<DownloadOptions> m_queue;
+    bool m_runningQueue = false;
+    QString m_currentTitle;
 
-    QLabel* m_updateBanner = nullptr;
-    QLabel* m_warningLabel = nullptr;
+    // UI
+    QFrame* m_toolsBanner = nullptr;
+    QLabel* m_toolsLabel = nullptr;
+    QPushButton* m_installToolsBtn = nullptr;
 
     QPushButton* m_themeBtn = nullptr;
-    QPushButton* m_updateBtn = nullptr;
+    QLabel* m_updateLabel = nullptr;
 
     QLineEdit* m_urlEdit = nullptr;
-    QPushButton* m_pasteBtn = nullptr;
-    QPushButton* m_clearBtn = nullptr;
-    QPushButton* m_checkBtn = nullptr;
+    QPushButton* m_infoBtn = nullptr;
+    QPushButton* m_queueBtn = nullptr;
 
     QLabel* m_thumbLabel = nullptr;
     QLabel* m_titleLabel = nullptr;
-    QLabel* m_platformBadge = nullptr;
     QLabel* m_metaLabel = nullptr;
 
-    QButtonGroup* m_formatGroup = nullptr;
     QPushButton* m_mp4Btn = nullptr;
     QPushButton* m_mp3Btn = nullptr;
     QComboBox* m_qualityCombo = nullptr;
+    QLineEdit* m_outputEdit = nullptr;
+    QPushButton* m_browseBtn = nullptr;
+    QPushButton* m_resetDirBtn = nullptr;
 
     QCheckBox* m_playlistCheck = nullptr;
     QCheckBox* m_subtitlesCheck = nullptr;
-    QCheckBox* m_sectionCheck = nullptr;
-    QLineEdit* m_startEdit = nullptr;
-    QLineEdit* m_endEdit = nullptr;
-
-    QLineEdit* m_folderEdit = nullptr;
-    QPushButton* m_defaultFolderBtn = nullptr;
-    QPushButton* m_browseBtn = nullptr;
-    QPushButton* m_openFolderBtn = nullptr;
+    QLineEdit* m_cookiesEdit = nullptr;
     QPushButton* m_cookiesBtn = nullptr;
-    QPushButton* m_clearCookiesBtn = nullptr;
 
-    QFrame* m_queueCard = nullptr;
-    QLabel* m_queueTitle = nullptr;
+    QCheckBox* m_cutCheck = nullptr;
+    QTimeEdit* m_startEdit = nullptr;
+    QTimeEdit* m_endEdit = nullptr;
+
     QListWidget* m_queueList = nullptr;
+    QPushButton* m_removeQueueBtn = nullptr;
     QPushButton* m_clearQueueBtn = nullptr;
 
     QProgressBar* m_progressBar = nullptr;
     QLabel* m_statusLabel = nullptr;
-    QLabel* m_speedLabel = nullptr;
-
-    QPushButton* m_addQueueBtn = nullptr;
     QPushButton* m_downloadBtn = nullptr;
     QPushButton* m_cancelBtn = nullptr;
 
-    QVector<DownloadOptions> m_queue;
-    bool m_runningQueue = false;
-    bool m_loadingSettings = false;
-    bool m_darkMode = false;
-    QString m_cookiesPath;
+    QString m_format = QStringLiteral("mp4");
 };
