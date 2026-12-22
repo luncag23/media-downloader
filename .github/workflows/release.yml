@@ -25,7 +25,7 @@ jobs:
         run: |
           $v = (Select-String installer\setup.iss -Pattern '#define MyAppVersion "(.+)"').Matches[0].Groups[1].Value
           foreach ($f in "src\MainWindow.cpp", "src\main.cpp") {
-            if (-not (Select-String $f -SimpleMatch "`"$v`"" -Quiet)) { throw "Versiunea $v lipseste din $f" }
+            if (-not (Select-String -Path $f -Pattern "`"$v`"" -SimpleMatch -Quiet)) { throw "Versiunea $v lipseste din $f" }
           }
           gh release view "v$v" *> $null
           $publish = if ($LASTEXITCODE -eq 0) { "false" } else { "true" }
