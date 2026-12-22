@@ -1,4 +1,4 @@
-#define MyAppName "MediaDownloader"
+﻿#define MyAppName "MediaDownloader"
 #define MyAppVersion "1.4.0"
 #define MyAppPublisher "luncag23"
 #define MyAppURL "https://github.com/luncag23/media-downloader"
@@ -24,14 +24,14 @@ SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 
 [Languages]
-Name: "romanian"; MessagesFile: "compiler:Languages\Romanian.isl"
+Name: "romanian"; MessagesFile: "Romanian.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "..\build\Release\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\portable\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
