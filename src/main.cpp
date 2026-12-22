@@ -10,6 +10,7 @@ int main(int argc, char* argv[])
     app.setApplicationName(QStringLiteral("MediaDownloader"));
     app.setApplicationVersion(QStringLiteral("1.4.3"));
     app.setOrganizationName(QStringLiteral("luncag23"));
+    // verificare
 
     Downloader::cleanupTempFiles();
 

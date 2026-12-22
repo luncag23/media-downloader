@@ -73,7 +73,9 @@ MainWindow::MainWindow(QWidget* parent)
 
     setWindowTitle(QStringLiteral("MediaDownloader v%1").arg(QLatin1String(kAppVersion)));
     resize(840, 760);
+
     setMinimumSize(780, 710);
+
     setMaximumSize(1180, 960);
 
     buildUi();
