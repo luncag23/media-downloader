@@ -4,8 +4,8 @@
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
-#include <QDir>
 #include <QDesktopServices>
+#include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -20,13 +20,12 @@
 #include <QMessageBox>
 #include <QNetworkRequest>
 #include <QPainter>
-#include <QPen>
 #include <QPalette>
+#include <QPen>
 #include <QPixmap>
 #include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
-#include <QScrollArea>
 #include <QStandardPaths>
 #include <QTimeEdit>
 #include <QUrl>
@@ -34,7 +33,7 @@
 #include <QVersionNumber>
 
 namespace {
-    constexpr auto kAppVersion = "1.5.0";
+    constexpr auto kAppVersion = "1.6.0";
     constexpr auto kLatestReleaseApi = "https://api.github.com/repos/luncag23/media-downloader/releases/latest";
 
     // Generează și salvează bifa albă o singură dată pe disc.
@@ -73,11 +72,9 @@ MainWindow::MainWindow(QWidget* parent)
     m_format = (m_config.format == QLatin1String("mp3")) ? QStringLiteral("mp3") : QStringLiteral("mp4");
 
     setWindowTitle(QStringLiteral("MediaDownloader v%1").arg(QLatin1String(kAppVersion)));
-    resize(840, 760);
-
-    setMinimumSize(780, 710);
-
-    setMaximumSize(1180, 960);
+    resize(920, 720);
+    setMinimumSize(840, 680);
+    setMaximumSize(1280, 960);
 
     buildUi();
     applyTheme(m_config.darkMode);
@@ -157,13 +154,8 @@ MainWindow::MainWindow(QWidget* parent)
 
 void MainWindow::buildUi()
 {
-    auto* scroll = new QScrollArea(this);
-    scroll->setWidgetResizable(true);
-    scroll->setFrameShape(QFrame::NoFrame);
-    setCentralWidget(scroll);
-
-    auto* root = new QWidget(scroll);
-    scroll->setWidget(root);
+    auto* root = new QWidget(this);
+    setCentralWidget(root);
 
     auto* mainLayout = new QVBoxLayout(root);
     mainLayout->setContentsMargins(24, 20, 24, 20);
@@ -172,18 +164,25 @@ void MainWindow::buildUi()
     // Header
     auto* header = new QHBoxLayout();
     auto* titleBox = new QVBoxLayout();
+    titleBox->setSpacing(2);
+
+    auto* titleRow = new QHBoxLayout();
+    titleRow->setSpacing(10);
     auto* appTitle = new QLabel(QStringLiteral("MediaDownloader"), root);
     appTitle->setObjectName(QStringLiteral("appTitle"));
-    auto* appSub = new QLabel(QStringLiteral("YouTube, Facebook, Instagram, TikTok — MP4 & MP3 universal"), root);
-    appSub->setObjectName(QStringLiteral("appSubtitle"));
-    titleBox->addWidget(appTitle);
-    titleBox->addWidget(appSub);
-    header->addLayout(titleBox, 1);
-
     m_updateLabel = new QLabel(root);
+    m_updateLabel->setObjectName(QStringLiteral("updateBadge"));
     m_updateLabel->setOpenExternalLinks(true);
     m_updateLabel->setVisible(false);
-    header->addWidget(m_updateLabel);
+    titleRow->addWidget(appTitle);
+    titleRow->addWidget(m_updateLabel);
+    titleRow->addStretch();
+
+    auto* appSub = new QLabel(QStringLiteral("YouTube, Facebook, Instagram, TikTok — MP4 & MP3 universal"), root);
+    appSub->setObjectName(QStringLiteral("appSubtitle"));
+    titleBox->addLayout(titleRow);
+    titleBox->addWidget(appSub);
+    header->addLayout(titleBox, 1);
 
     m_themeBtn = new QPushButton(m_config.darkMode ? QStringLiteral("Mod luminos") : QStringLiteral("Mod întunecat"), root);
     m_themeBtn->setObjectName(QStringLiteral("pillBtn"));
@@ -206,18 +205,18 @@ void MainWindow::buildUi()
     bannerLayout->addWidget(m_installToolsBtn);
     mainLayout->addWidget(m_toolsBanner);
 
-    // Card Link + Verifică
+    // Card Link (un singur câmp de link)
     auto* linkCard = new QFrame(root);
     linkCard->setObjectName(QStringLiteral("card"));
-    auto* linkLayout = new QVBoxLayout(linkCard);
-    linkLayout->setContentsMargins(16, 14, 16, 14);
-    linkLayout->setSpacing(10);
+    auto* urlRow = new QHBoxLayout(linkCard);
+    urlRow->setContentsMargins(14, 12, 14, 12);
+    urlRow->setSpacing(8);
 
-    auto* urlRow = new QHBoxLayout();
     m_urlEdit = new QLineEdit(linkCard);
     m_urlEdit->setPlaceholderText(QStringLiteral("Lipește link-ul video sau playlist..."));
     m_urlEdit->setFixedHeight(38);
     connect(m_urlEdit, &QLineEdit::textChanged, this, [this]() { m_currentTitle.clear(); });
+
     m_pasteBtn = new QPushButton(QStringLiteral("Lipește"), linkCard);
     m_pasteBtn->setObjectName(QStringLiteral("pillBtn"));
     m_pasteBtn->setFixedHeight(38);
@@ -227,44 +226,63 @@ void MainWindow::buildUi()
     m_queueBtn = new QPushButton(QStringLiteral("+ Coadă"), linkCard);
     m_queueBtn->setObjectName(QStringLiteral("pillBtn"));
     m_queueBtn->setFixedHeight(38);
+
     connect(m_pasteBtn, &QPushButton::clicked, this, &MainWindow::onPasteUrl);
     connect(m_infoBtn, &QPushButton::clicked, this, &MainWindow::onFetchInfo);
     connect(m_queueBtn, &QPushButton::clicked, this, &MainWindow::onAddToQueue);
+
     urlRow->addWidget(m_urlEdit, 1);
     urlRow->addWidget(m_pasteBtn);
     urlRow->addWidget(m_infoBtn);
     urlRow->addWidget(m_queueBtn);
-    linkLayout->addLayout(urlRow);
-
-    auto* previewRow = new QHBoxLayout();
-    previewRow->setSpacing(12);
-    m_thumbLabel = new QLabel(QStringLiteral("Fără previzualizare"), linkCard);
-    m_thumbLabel->setObjectName(QStringLiteral("thumbBox"));
-    m_thumbLabel->setAlignment(Qt::AlignCenter);
-    m_thumbLabel->setFixedSize(160, 90);
-    previewRow->addWidget(m_thumbLabel);
-
-    auto* metaCol = new QVBoxLayout();
-    m_titleLabel = new QLabel(QStringLiteral("Introdu un link și apasă „Verifică”"), linkCard);
-    m_titleLabel->setObjectName(QStringLiteral("videoTitle"));
-    m_titleLabel->setWordWrap(true);
-    m_metaLabel = new QLabel(linkCard);
-    m_metaLabel->setObjectName(QStringLiteral("appSubtitle"));
-    metaCol->addWidget(m_titleLabel);
-    metaCol->addWidget(m_metaLabel);
-    metaCol->addStretch();
-    previewRow->addLayout(metaCol, 1);
-    linkLayout->addLayout(previewRow);
     mainLayout->addWidget(linkCard);
 
-    // Card Format & Salvare
+    // Zonă centrală pe 2 coloane: Previzualizare (stânga) + Opțiuni Descărcare (dreapta)
+    auto* midRow = new QHBoxLayout();
+    midRow->setSpacing(14);
+
+    // Stânga: Previzualizare video
+    auto* previewCard = new QFrame(root);
+    previewCard->setObjectName(QStringLiteral("card"));
+    auto* previewLayout = new QVBoxLayout(previewCard);
+    previewLayout->setContentsMargins(16, 14, 16, 14);
+    previewLayout->setSpacing(10);
+
+    auto* previewHeader = new QLabel(QStringLiteral("Previzualizare video"), previewCard);
+    previewHeader->setObjectName(QStringLiteral("sectionTitle"));
+    previewLayout->addWidget(previewHeader);
+
+    m_thumbLabel = new QLabel(QStringLiteral("Fără previzualizare"), previewCard);
+    m_thumbLabel->setObjectName(QStringLiteral("thumbBox"));
+    m_thumbLabel->setAlignment(Qt::AlignCenter);
+    m_thumbLabel->setFixedSize(320, 180);
+    m_thumbLabel->setScaledContents(false);
+    previewLayout->addWidget(m_thumbLabel, 0, Qt::AlignHCenter);
+
+    m_titleLabel = new QLabel(QStringLiteral("Introdu un link și apasă „Verifică”"), previewCard);
+    m_titleLabel->setObjectName(QStringLiteral("videoTitle"));
+    m_titleLabel->setWordWrap(true);
+    m_metaLabel = new QLabel(previewCard);
+    m_metaLabel->setObjectName(QStringLiteral("appSubtitle"));
+    previewLayout->addWidget(m_titleLabel);
+    previewLayout->addWidget(m_metaLabel);
+    previewLayout->addStretch();
+
+    midRow->addWidget(previewCard, 4);
+
+    // Dreapta: Opțiuni Descărcare
     auto* optCard = new QFrame(root);
     optCard->setObjectName(QStringLiteral("card"));
     auto* optLayout = new QVBoxLayout(optCard);
     optLayout->setContentsMargins(16, 14, 16, 14);
     optLayout->setSpacing(10);
 
+    auto* optHeader = new QLabel(QStringLiteral("Opțiuni Descărcare"), optCard);
+    optHeader->setObjectName(QStringLiteral("sectionTitle"));
+    optLayout->addWidget(optHeader);
+
     auto* fmtRow = new QHBoxLayout();
+    fmtRow->setSpacing(8);
     m_mp4Btn = new QPushButton(QStringLiteral("Video MP4"), optCard);
     m_mp3Btn = new QPushButton(QStringLiteral("Audio MP3"), optCard);
     m_mp4Btn->setCheckable(true);
@@ -275,16 +293,16 @@ void MainWindow::buildUi()
     m_mp3Btn->setObjectName(QStringLiteral("segBtn"));
     connect(m_mp4Btn, &QPushButton::clicked, this, [this]() { onFormatChanged(QStringLiteral("mp4")); });
     connect(m_mp3Btn, &QPushButton::clicked, this, [this]() { onFormatChanged(QStringLiteral("mp3")); });
+    fmtRow->addWidget(m_mp4Btn, 1);
+    fmtRow->addWidget(m_mp3Btn, 1);
+    optLayout->addLayout(fmtRow);
 
     m_qualityCombo = new QComboBox(optCard);
     m_qualityCombo->setFixedHeight(36);
-    fmtRow->addWidget(m_mp4Btn);
-    fmtRow->addWidget(m_mp3Btn);
-    fmtRow->addSpacing(12);
-    fmtRow->addWidget(m_qualityCombo, 1);
-    optLayout->addLayout(fmtRow);
+    optLayout->addWidget(m_qualityCombo);
 
     auto* dirRow = new QHBoxLayout();
+    dirRow->setSpacing(8);
     m_outputEdit = new QLineEdit(m_config.outputDir, optCard);
     m_outputEdit->setFixedHeight(36);
     m_browseBtn = new QPushButton(QStringLiteral("Alege folder"), optCard);
@@ -300,45 +318,52 @@ void MainWindow::buildUi()
     dirRow->addWidget(m_resetDirBtn);
     optLayout->addLayout(dirRow);
 
-    auto* extraRow = new QHBoxLayout();
+    auto* checksRow = new QHBoxLayout();
+    checksRow->setSpacing(16);
     m_playlistCheck = new QCheckBox(QStringLiteral("Playlist complet"), optCard);
     m_subtitlesCheck = new QCheckBox(QStringLiteral("Subtitrări RO/EN"), optCard);
+    checksRow->addWidget(m_playlistCheck);
+    checksRow->addWidget(m_subtitlesCheck);
+    checksRow->addStretch();
+    optLayout->addLayout(checksRow);
+
+    auto* cookiesRow = new QHBoxLayout();
+    cookiesRow->setSpacing(8);
     m_cookiesEdit = new QLineEdit(m_config.cookiesPath, optCard);
     m_cookiesEdit->setPlaceholderText(QStringLiteral("cookies.txt (opțional)"));
-    m_cookiesEdit->setFixedHeight(32);
+    m_cookiesEdit->setFixedHeight(34);
     m_cookiesBtn = new QPushButton(QStringLiteral("Cookies"), optCard);
     m_cookiesBtn->setObjectName(QStringLiteral("pillBtn"));
-    m_cookiesBtn->setFixedHeight(32);
+    m_cookiesBtn->setFixedHeight(34);
     connect(m_cookiesBtn, &QPushButton::clicked, this, &MainWindow::onBrowseCookies);
-    extraRow->addWidget(m_playlistCheck);
-    extraRow->addWidget(m_subtitlesCheck);
-    extraRow->addSpacing(8);
-    extraRow->addWidget(m_cookiesEdit, 1);
-    extraRow->addWidget(m_cookiesBtn);
-    optLayout->addLayout(extraRow);
+    cookiesRow->addWidget(m_cookiesEdit, 1);
+    cookiesRow->addWidget(m_cookiesBtn);
+    optLayout->addLayout(cookiesRow);
 
     auto* cutRow = new QHBoxLayout();
+    cutRow->setSpacing(8);
     m_cutCheck = new QCheckBox(QStringLiteral("Taie doar o secvență"), optCard);
     auto makeTimeEdit = [optCard](const QTime& value) {
         auto* edit = new QTimeEdit(value, optCard);
         edit->setDisplayFormat(QStringLiteral("HH:mm:ss"));
         edit->setButtonSymbols(QAbstractSpinBox::NoButtons);
         edit->setAlignment(Qt::AlignCenter);
-        edit->setFixedSize(100, 32);
+        edit->setFixedSize(92, 32);
         return edit;
         };
     m_startEdit = makeTimeEdit(QTime(0, 0, 0));
     m_endEdit = makeTimeEdit(QTime(0, 1, 0));
     cutRow->addWidget(m_cutCheck);
-    cutRow->addSpacing(8);
+    cutRow->addStretch();
     cutRow->addWidget(new QLabel(QStringLiteral("Start:"), optCard));
     cutRow->addWidget(m_startEdit);
     cutRow->addWidget(new QLabel(QStringLiteral("Finish:"), optCard));
     cutRow->addWidget(m_endEdit);
-    cutRow->addStretch();
     optLayout->addLayout(cutRow);
 
-    mainLayout->addWidget(optCard);
+    optLayout->addStretch();
+    midRow->addWidget(optCard, 5);
+    mainLayout->addLayout(midRow);
 
     // Card Coadă
     auto* queueCard = new QFrame(root);
@@ -348,7 +373,9 @@ void MainWindow::buildUi()
     qLayout->setSpacing(8);
 
     auto* qHeader = new QHBoxLayout();
-    qHeader->addWidget(new QLabel(QStringLiteral("Coadă descărcare"), queueCard), 1);
+    auto* qTitle = new QLabel(QStringLiteral("Coadă descărcare"), queueCard);
+    qTitle->setObjectName(QStringLiteral("sectionTitle"));
+    qHeader->addWidget(qTitle, 1);
     m_removeQueueBtn = new QPushButton(QStringLiteral("Șterge selectat"), queueCard);
     m_removeQueueBtn->setObjectName(QStringLiteral("pillBtn"));
     m_removeQueueBtn->setFixedHeight(28);
@@ -362,7 +389,7 @@ void MainWindow::buildUi()
     qLayout->addLayout(qHeader);
 
     m_queueList = new QListWidget(queueCard);
-    m_queueList->setFixedHeight(96);
+    m_queueList->setFixedHeight(92);
     qLayout->addWidget(m_queueList);
     mainLayout->addWidget(queueCard);
 
@@ -370,11 +397,12 @@ void MainWindow::buildUi()
     m_progressBar = new QProgressBar(root);
     m_progressBar->setRange(0, 100);
     m_progressBar->setValue(0);
-    m_progressBar->setFixedHeight(10);
+    m_progressBar->setFixedHeight(8);
     m_progressBar->setTextVisible(false);
     mainLayout->addWidget(m_progressBar);
 
     auto* actionRow = new QHBoxLayout();
+    actionRow->setSpacing(10);
     m_statusLabel = new QLabel(QStringLiteral("Pregătit."), root);
     m_statusLabel->setObjectName(QStringLiteral("appSubtitle"));
     m_cancelBtn = new QPushButton(QStringLiteral("Anulează"), root);
@@ -384,7 +412,7 @@ void MainWindow::buildUi()
     m_downloadBtn = new QPushButton(QStringLiteral("Descarcă"), root);
     m_downloadBtn->setObjectName(QStringLiteral("primaryBtn"));
     m_downloadBtn->setFixedHeight(40);
-    m_downloadBtn->setMinimumWidth(140);
+    m_downloadBtn->setMinimumWidth(148);
     connect(m_cancelBtn, &QPushButton::clicked, this, &MainWindow::onCancel);
     connect(m_downloadBtn, &QPushButton::clicked, this, &MainWindow::onDownloadNow);
     actionRow->addWidget(m_statusLabel, 1);
@@ -400,15 +428,16 @@ void MainWindow::applyTheme(bool dark)
     m_config.darkMode = dark;
     m_themeBtn->setText(dark ? QStringLiteral("Mod luminos") : QStringLiteral("Mod întunecat"));
 
-    const QString bg = dark ? "#121614" : "#f3f5f4";
-    const QString card = dark ? "#1a201d" : "#ffffff";
-    const QString border = dark ? "#2c3531" : "#dde3e0";
-    const QString text = dark ? "#e8eeeb" : "#17201b";
-    const QString muted = dark ? "#94a39b" : "#64716a";
-    const QString field = dark ? "#141917" : "#f9faf9";
-    const QString hover = dark ? "#252e29" : "#edf1ef";
-    const QString accent = dark ? "#2f9e62" : "#177a47";
-    const QString accentHover = dark ? "#37b071" : "#126238";
+    const QString bg = dark ? "#0e1311" : "#f2f5f3";
+    const QString card = dark ? "#161e1a" : "#ffffff";
+    const QString border = dark ? "#24332b" : "#d9e2dd";
+    const QString text = dark ? "#edf2ef" : "#151f1a";
+    const QString muted = dark ? "#8fa197" : "#5e6e65";
+    const QString field = dark ? "#101714" : "#f7faf8";
+    const QString hover = dark ? "#1f2b25" : "#eaf0ec";
+    const QString accent = dark ? "#10b981" : "#0f8f5c";
+    const QString accentHover = dark ? "#34d399" : "#0b754b";
+    const QString accentText = dark ? "#062116" : "#ffffff";
 
     QPalette p;
     p.setColor(QPalette::Window, QColor(bg));
@@ -419,12 +448,12 @@ void MainWindow::applyTheme(bool dark)
     p.setColor(QPalette::ButtonText, QColor(text));
     p.setColor(QPalette::PlaceholderText, QColor(muted));
     p.setColor(QPalette::Highlight, QColor(accent));
-    p.setColor(QPalette::HighlightedText, Qt::white);
+    p.setColor(QPalette::HighlightedText, QColor(accentText));
     qApp->setPalette(p);
 
     setStyleSheet(QStringLiteral(R"(
         QWidget { font-family: "Segoe UI"; font-size: 13px; color: %4; }
-        QMainWindow, QScrollArea, QScrollArea > QWidget > QWidget { background: %1; }
+        QMainWindow { background: %1; }
         QLabel, QCheckBox { background: transparent; }
         QCheckBox { spacing: 8px; }
         QCheckBox::indicator {
@@ -438,10 +467,15 @@ void MainWindow::applyTheme(bool dark)
 
         #card, #banner { background: %2; border: 1px solid %3; border-radius: 12px; }
         #banner { border-left: 4px solid %8; }
-        #appTitle { font-size: 22px; font-weight: 600; }
+        #appTitle { font-size: 23px; font-weight: 700; }
+        #sectionTitle { font-size: 14px; font-weight: 600; }
         #appSubtitle { color: %5; font-size: 12px; }
-        #videoTitle { font-size: 15px; font-weight: 600; }
-        #thumbBox { background: %6; border-radius: 8px; color: %5; }
+        #updateBadge {
+            background: %7; color: %8; border: 1px solid %3;
+            border-radius: 10px; padding: 2px 10px; font-size: 11px; font-weight: 600;
+        }
+        #videoTitle { font-size: 14px; font-weight: 600; }
+        #thumbBox { background: %6; border: 1px solid %3; border-radius: 10px; color: %5; }
 
         QLineEdit, QTimeEdit, QComboBox, QListWidget {
             background: %6; border: 1px solid %3; border-radius: 8px; padding: 2px 10px;
@@ -451,19 +485,22 @@ void MainWindow::applyTheme(bool dark)
 
         QPushButton {
             background: %2; border: 1px solid %3; border-radius: 8px;
-            padding: 0 14px; min-height: 26px;
+            padding: 0 14px; min-height: 26px; font-weight: 500;
         }
-        QPushButton:hover { background: %7; }
+        QPushButton:hover { background: %7; border-color: %5; }
         QPushButton:disabled { color: %5; }
         #segBtn:checked, #primaryBtn {
-            background: %8; border-color: %8; color: white; font-weight: 600;
+            background: %8; border-color: %8; color: %11; font-weight: 700;
         }
-        #primaryBtn:hover { background: %9; }
+        #segBtn:checked:hover, #primaryBtn:hover { background: %9; border-color: %9; }
         #primaryBtn:disabled { background: %3; border-color: %3; color: %5; }
 
-        QProgressBar { background: %3; border: none; border-radius: 5px; }
-        QProgressBar::chunk { background: %8; border-radius: 5px; }
-    )").arg(bg, card, border, text, muted, field, hover, accent, accentHover, checkIconPath()));
+        QProgressBar { background: %3; border: none; border-radius: 4px; }
+        QProgressBar::chunk {
+            background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 %8, stop:1 %9);
+            border-radius: 4px;
+        }
+    )").arg(bg, card, border, text, muted, field, hover, accent, accentHover, checkIconPath(), accentText));
 }
 
 void MainWindow::updateToolsBanner()
@@ -602,7 +639,10 @@ void MainWindow::loadThumbnail(const QString& url)
         if (reply->error() == QNetworkReply::NoError) {
             QPixmap pm;
             if (pm.loadFromData(reply->readAll())) {
-                m_thumbLabel->setPixmap(pm.scaled(m_thumbLabel->size(), Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation));
+                const QPixmap scaled = pm.scaled(m_thumbLabel->size(), Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+                const int x = (scaled.width() - m_thumbLabel->width()) / 2;
+                const int y = (scaled.height() - m_thumbLabel->height()) / 2;
+                m_thumbLabel->setPixmap(scaled.copy(x, y, m_thumbLabel->width(), m_thumbLabel->height()));
                 m_thumbLabel->setText(QString());
                 loaded = true;
             }
