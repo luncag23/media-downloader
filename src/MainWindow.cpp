@@ -7,6 +7,7 @@
 #include <QDesktopServices>
 #include <QFile>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QJsonArray>
@@ -32,22 +33,29 @@
 #include <QVersionNumber>
 
 namespace {
-    constexpr auto kAppVersion = "1.4.3";
+    constexpr auto kAppVersion = "1.4.4";
     constexpr auto kLatestReleaseApi = "https://api.github.com/repos/luncag23/media-downloader/releases/latest";
 
-    // Desenează bifa albă folosită de casetele de bifat și întoarce calea ei.
+    // Generează și salvează bifa albă o singură dată pe disc.
     QString checkIconPath()
     {
+        static QString cachedPath;
+        if (!cachedPath.isEmpty() && QFileInfo::exists(cachedPath)) {
+            return cachedPath;
+        }
         const QString path = QDir::tempPath() + QStringLiteral("/md_check.png");
-        QPixmap pm(32, 32);
-        pm.fill(Qt::transparent);
-        QPainter painter(&pm);
-        painter.setRenderHint(QPainter::Antialiasing);
-        painter.setPen(QPen(Qt::white, 4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        painter.drawPolyline(QPolygonF{ QPointF(7, 17), QPointF(13, 23), QPointF(25, 10) });
-        painter.end();
-        pm.save(path);
-        return path;
+        if (!QFileInfo::exists(path)) {
+            QPixmap pm(32, 32);
+            pm.fill(Qt::transparent);
+            QPainter painter(&pm);
+            painter.setRenderHint(QPainter::Antialiasing);
+            painter.setPen(QPen(Qt::white, 4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter.drawPolyline(QPolygonF{ QPointF(7, 17), QPointF(13, 23), QPointF(25, 10) });
+            painter.end();
+            pm.save(path);
+        }
+        cachedPath = path;
+        return cachedPath;
     }
 } // namespace
 
@@ -60,6 +68,7 @@ MainWindow::MainWindow(QWidget* parent)
     if (m_config.outputDir.trimmed().isEmpty()) {
         m_config.outputDir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
     }
+    Downloader::cleanupTempFiles(m_config.outputDir);
     m_format = (m_config.format == QLatin1String("mp3")) ? QStringLiteral("mp3") : QStringLiteral("mp4");
 
     setWindowTitle(QStringLiteral("MediaDownloader v%1").arg(QLatin1String(kAppVersion)));
@@ -481,7 +490,9 @@ void MainWindow::onFormatChanged(const QString& format)
         const int idx = m_qualityCombo->findData(m_config.videoQuality);
         if (idx >= 0) m_qualityCombo->setCurrentIndex(idx);
     }
-    saveCurrentConfig();
+    if (isVisible()) {
+        saveCurrentConfig();
+    }
 }
 
 void MainWindow::onBrowseOutput()

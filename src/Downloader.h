@@ -40,7 +40,7 @@ public:
     static QString findYtDlp();
     static QString findFfmpeg();
     static bool toolsReady();
-    static void cleanupTempFiles();
+    static void cleanupTempFiles(const QString& extraDir = QString());
 
     void installTools();
     void fetchInfo(const QString& url, const QString& cookiesPath = QString());
@@ -66,6 +66,8 @@ private:
         Downloading,
         DownloadingForCut,
         ProbingCodec,
+        ProbingCutSource,
+        DetectingEncoder,
         Transcoding,
         CuttingLocal
     };
@@ -73,12 +75,18 @@ private:
     void runProcess(const QString& program, const QStringList& args, Stage stage);
     void startNextInstallStep();
     void proceedAfterDownload();
-    void startCodecProbe(const QString& filePath);
+    void startCodecProbe(const QString& filePath, Stage stage);
+    void ensureEncoderThenRun(bool forCut);
+    void startNextEncoderTest();
     void startUniversalTranscode(const QString& filePath);
-    void startLocalCut(const QString& sourcePath);
-    QString detectBestH264Encoder(const QString& ffmpegPath);
+    void startLocalCut(const QString& sourcePath, bool copyStream);
+    bool isCodecUniversal(const QString& stderrText) const;
+    void saveCachedEncoder(const QString& encoder);
+    QString loadCachedEncoder() const;
+    QString ffmpegCacheKey() const;
 
     static QStringList commonYtDlpArgs(const QString& cookiesPath);
+    static QString mp4FormatSelector(const QString& quality);
     static QString sanitizeFileName(const QString& name);
     static QString formatTimeTag(const QString& time);
     static QString friendlyError(const QString& raw);
@@ -95,5 +103,8 @@ private:
     QString m_cutSourcePath;
     QString m_detectedTitle;
     QString m_cachedEncoder;
+    QStringList m_encoderCandidates;
+    int m_encoderTestIndex = 0;
+    bool m_pendingEncoderForCut = false;
     int m_installStep = 0;
 };
